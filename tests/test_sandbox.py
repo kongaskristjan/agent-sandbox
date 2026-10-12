@@ -217,8 +217,8 @@ class ProfileTests(unittest.TestCase):
 
     def test_dialog_creates_and_edits_profile(self):
         self.feature("zz-tools", 'description = "my user tools"\n')
-        # name, cuda base, toggle python off and rust on, opencode off, codex default, host, ports
-        output = self.config(stdin="dev\n2\n3 4\n\n2\n\n2\n2\n3000 5173:5173\n")
+        # name, cuda base, playwright/rust, claude/codex, codex default, host, ports
+        output = self.config(stdin="dev\n2\n 2 , 4 \n1,3\n2\n2\n3000 5173:5173\n")
         self.assertIn("my user tools", output)
         self.assertIn("Saved profile 'dev' (default)", output)
         path = self.base / "config/agent-sandbox/config.toml"
@@ -231,6 +231,23 @@ class ProfileTests(unittest.TestCase):
         expected["profiles"]["dev"]["ports"] = []
         self.assertEqual(tomllib.loads(path.read_text()), expected)
         self.assertIn("* dev", self.config("--list"))
+
+    def test_selection_keeps_clears_and_replaces_current_items(self):
+        items = [("one", "First"), ("two", "Second"), ("three", "Third")]
+        for answer, expected in (("", ["one"]), ("none", []),
+                                 (" 2 , 3 ", ["two", "three"]),
+                                 ("3,2,2", ["two", "three"])):
+            with self.subTest(answer=answer), patch("builtins.input", return_value=answer), \
+                    patch("builtins.print"):
+                self.assertEqual(profiles.select_items("Items", items, ["one"]), expected)
+
+    def test_invalid_selection_does_not_change_current_items(self):
+        items = [("one", "First"), ("two", "Second")]
+        for answer in ("2,3", "2,0", "2,no", "2,", "1 2", "²"):
+            with self.subTest(answer=answer), patch("builtins.input", side_effect=[answer, ""]), \
+                    patch("builtins.print") as output:
+                self.assertEqual(profiles.select_items("Items", items, ["one"]), ["one"])
+                output.assert_any_call("  Enter comma-separated numbers from 1 to 2, or 'none'.")
 
 
 class SandboxTests(unittest.TestCase):

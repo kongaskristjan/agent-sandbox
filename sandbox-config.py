@@ -501,23 +501,27 @@ def choose(title, options, default):
         print(f"  Enter a number from 1 to {len(options)}.")
 
 
-def toggle(title, items, selected):
+def select_items(title, items, selected):
     """items: [(name, description)]; returns the selected names in item order."""
     selected = set(selected)
     width = max(len(name) for name, _ in items)
     while True:
-        print(f"{title} (toggle by number, Enter to accept):")
+        print(f"{title} (checked items are currently selected):")
         for i, (name, description) in enumerate(items, 1):
             mark = "x" if name in selected else " "
             print(f"  [{mark}] {i} {name.ljust(width)}  {description}".rstrip())
-        answer = ask("> ")
+        answer = ask('Enter all desired numbers, separated by commas (e.g. 2,3); '
+                     'Enter keeps current selection; "none" clears: ')
         if not answer:
             return [name for name, _ in items if name in selected]
-        for token in answer.replace(",", " ").split():
-            if token.isdigit() and 1 <= int(token) <= len(items):
-                selected ^= {items[int(token) - 1][0]}
-            else:
-                print(f"  Ignoring '{token}': not a number from the list.")
+        if answer.lower() == "none":
+            return []
+        tokens = [token.strip() for token in answer.split(",")]
+        if all(token.isascii() and token.isdigit() and 1 <= int(token) <= len(items)
+               for token in tokens):
+            selected = {items[int(token) - 1][0] for token in tokens}
+            return [name for name, _ in items if name in selected]
+        print(f"  Enter comma-separated numbers from 1 to {len(items)}, or 'none'.")
 
 
 def ask_ports(current):
@@ -560,11 +564,11 @@ def edit_profile(config, features, name=None):
     profile = {"base": choose("Base image:", [(k, v[1]) for k, v in BASES.items()], current["base"])}
     if features:
         items = [(n, features[n]["description"]) for n in sorted(features)]
-        profile["features"] = toggle("Features", items, current["features"])
+        profile["features"] = select_items("Features", items, current["features"])
     else:
         profile["features"] = []
     while True:
-        agents = toggle("Agents", [(k, v[0]) for k, v in AGENTS.items()], current["agents"])
+        agents = select_items("Agents", [(k, v[0]) for k, v in AGENTS.items()], current["agents"])
         if agents:
             break
         print("  Select at least one agent.")
