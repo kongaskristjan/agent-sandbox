@@ -525,11 +525,17 @@ def select_items(title, items, selected):
 
 
 def ask_ports(current):
+    print("Ports let your computer access services running inside the sandbox,")
+    print("such as a web app or development server. Skip this if you don't need that.")
+    print("  3000       Open localhost:3000 to reach sandbox port 3000.")
+    print("  8080:3000  Open localhost:8080 to reach sandbox port 3000.")
+    print("Only this computer can connect by default (localhost).")
+    print("Separate multiple ports with commas or spaces, e.g. 3000, 5173.")
     shown = " ".join(map(str, current))
-    hint = f' [{shown}] ("none" to clear)' if current else \
-        ' (e.g. "3000 5173:5173"; localhost only, "0.0.0.0:3000:3000" for all interfaces; blank for none)'
+    hint = f' [{shown}] (Enter keeps current ports; "none" clears)' if current else \
+        ' (Enter for no ports; "none" clears)'
     while True:
-        answer = ask(f"Ports to publish{hint}: ")
+        answer = ask(f"Ports{hint}: ")
         if not answer:
             return current
         if answer == "none":

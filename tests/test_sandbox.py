@@ -220,6 +220,13 @@ class ProfileTests(unittest.TestCase):
         # name, cuda base, playwright/rust, claude/codex, codex default, host, ports
         output = self.config(stdin="dev\n2\n 2 , 4 \n1,3\n2\n2\n3000 5173:5173\n")
         self.assertIn("my user tools", output)
+        self.assertIn("Ports let your computer access services running inside the sandbox", output)
+        self.assertIn("web app or development server", output)
+        self.assertIn("3000       Open localhost:3000 to reach sandbox port 3000.", output)
+        self.assertIn("8080:3000  Open localhost:8080 to reach sandbox port 3000.", output)
+        self.assertIn("Only this computer can connect by default (localhost).", output)
+        self.assertIn("Separate multiple ports with commas or spaces, e.g. 3000, 5173.", output)
+        self.assertIn('Ports (Enter for no ports; "none" clears):', output)
         self.assertIn("Saved profile 'dev' (default)", output)
         path = self.base / "config/agent-sandbox/config.toml"
         expected = {"default": "dev", "profiles": {"dev": {
@@ -227,7 +234,8 @@ class ProfileTests(unittest.TestCase):
             "default_agent": "codex", "network": "host", "ports": [3000, "5173:5173"]}}}
         self.assertEqual(tomllib.loads(path.read_text()), expected)
         # Menu: edit profile 1, keep every pre-filled answer except clearing the ports.
-        self.config(stdin="2\n1\n\n\n\n\n\nnone\n5\n")
+        output = self.config(stdin="2\n1\n\n\n\n\n\nnone\n5\n")
+        self.assertIn('Ports [3000 5173:5173] (Enter keeps current ports; "none" clears):', output)
         expected["profiles"]["dev"]["ports"] = []
         self.assertEqual(tomllib.loads(path.read_text()), expected)
         self.assertIn("* dev", self.config("--list"))
