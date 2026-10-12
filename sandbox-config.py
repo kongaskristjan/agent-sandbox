@@ -36,7 +36,7 @@ NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 VOLUME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*\Z")
 ENV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 APT_RE = re.compile(r"[a-z0-9][a-z0-9+.:=~-]*\Z")
-PORT_RE = re.compile(r"(?:\d{1,3}(?:\.\d{1,3}){3}:)?\d{1,5}(?:-\d{1,5})?(?::\d{1,5}(?:-\d{1,5})?)?(?:/(?:tcp|udp))?\Z")
+PORT_RE = re.compile(r"(?:(?:\d{1,3}(?:\.\d{1,3}){3}:)?\d{1,5}(?:-\d{1,5})?:)?\d{1,5}(?:-\d{1,5})?(?:/(?:tcp|udp))?\Z")
 
 
 class ConfigError(Exception):
@@ -134,12 +134,18 @@ def check_ports(where, ports):
         ok = (isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536) or (
             isinstance(port, str) and PORT_RE.match(port))
         if not ok:
-            raise ConfigError(f"{where}: invalid port {port!r} (use 3000 or \"8080:3000\")")
+            raise ConfigError(f"{where}: invalid port {port!r} "
+                              "(use 3000, \"8080:3000\" or \"0.0.0.0:8080:3000\")")
     return ports
 
 
 def publish_spec(port):
-    return f"{port}:{port}" if isinstance(port, int) or ":" not in port.split("/")[0] else port
+    # Bind to localhost unless the spec names a host IP.
+    spec = str(port)
+    ports = spec.split("/")[0]
+    if ports.count(":") == 2:
+        return spec
+    return f"127.0.0.1:{spec}" if ":" in ports else f"127.0.0.1:{ports}:{spec}"
 
 
 def check_unknown(where, data, allowed):
@@ -516,7 +522,8 @@ def toggle(title, items, selected):
 
 def ask_ports(current):
     shown = " ".join(map(str, current))
-    hint = f' [{shown}] ("none" to clear)' if current else ' (e.g. "3000 5173:5173", blank for none)'
+    hint = f' [{shown}] ("none" to clear)' if current else \
+        ' (e.g. "3000 5173:5173"; localhost only, "0.0.0.0:3000:3000" for all interfaces; blank for none)'
     while True:
         answer = ask(f"Ports to publish{hint}: ")
         if not answer:

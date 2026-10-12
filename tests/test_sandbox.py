@@ -201,6 +201,14 @@ class ProfileTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaisesRegex(profiles.ConfigError, message):
                 profiles.check_profile("p", raw)
 
+    def test_ports_bind_to_localhost_unless_ip_given(self):
+        for port, spec in ((3000, "127.0.0.1:3000:3000"), ("8080:3000", "127.0.0.1:8080:3000"),
+                           ("53/udp", "127.0.0.1:53:53/udp"), ("0.0.0.0:3000:3000", "0.0.0.0:3000:3000")):
+            with self.subTest(port=port):
+                self.assertEqual(profiles.publish_spec(profiles.check_ports("p", [port])[0]), spec)
+        with self.assertRaisesRegex(profiles.ConfigError, "invalid port"):
+            profiles.check_ports("p", ["127.0.0.1:3000"])
+
     def config(self, *args, stdin=""):
         result = subprocess.run([sys.executable, str(ROOT / "sandbox-config.py"), "config", *args],
                                 input=stdin, env={**os.environ, **self.env}, capture_output=True, text=True)
@@ -422,10 +430,11 @@ if "run" in sys.argv:
         project.write_text('profile = "oc"\nports = [8080]\n')
         data = self.launch()
         self.assertIn("profile oc", data["status"])
-        self.assertEqual(self.run_override(data), {"ports": ["8080:8080"]})
+        self.assertEqual(self.run_override(data), {"ports": ["127.0.0.1:8080:8080"]})
         data = self.launch("-p", "dev")
         self.assertIn("profile dev", data["status"])
-        self.assertEqual(self.run_override(data), {"ports": ["3000:3000", "8080:8080"]})
+        self.assertEqual(self.run_override(data),
+                         {"ports": ["127.0.0.1:3000:3000", "127.0.0.1:8080:8080"]})
         project.write_text('network = "host"\nports = [8080]\n')
         data = self.launch()
         self.assertIn("profile dev, host networking", data["status"])
@@ -512,7 +521,8 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
                     self.assertEqual(service.get("runtime"), "nvidia" if profile == "gpu" else None)
                     host = mode == "rootless" or profile == "gpu"
                     self.assertEqual(service.get("network_mode"), "host" if host else None)
-                    self.assertEqual(bool(service.get("ports")), not host)
+                    self.assertEqual([p["host_ip"] for p in service.get("ports", [])],
+                                     [] if host else ["127.0.0.1"])
 
     def run_entrypoint(self, host_login, persisted=None, api_keys="false", setup=False, config=None,
                        agent="codex", opencode_config=None):

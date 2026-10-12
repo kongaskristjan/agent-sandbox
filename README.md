@@ -97,7 +97,7 @@ features = ["python", "rust", "node-ts", "playwright"]
 agents = ["claude", "opencode", "codex"]  # installed agents, at least one
 default_agent = "claude"        # runs when no agent flag is given
 network = "bridge"              # or "host"
-ports = [3000, "5173:5173"]     # published ports; 3000 means 3000:3000
+ports = [3000, "5173:5173"]     # published on 127.0.0.1; 3000 means 3000:3000
 ```
 
 Every key except the table name is optional; the defaults are `ubuntu`, no
@@ -116,9 +116,10 @@ network = "host"    # replaces the profile's network
 `--opencode`, `--codex` and `--agents` pick an agent at run time; asking for an
 agent the profile doesn't install is an error.
 
-Ports are published with `docker compose run --service-ports`. A port like
-`3000` binds on all host interfaces; write `"127.0.0.1:3000:3000"` to keep it
-local. Under host networking (rootless Docker, `network = "host"`,
+Ports are published with `docker compose run --service-ports` and bind to
+`127.0.0.1` only: `3000` becomes `127.0.0.1:3000:3000` and `"8080:3000"` becomes
+`127.0.0.1:8080:3000`. To reach a port from the LAN, name the host IP, e.g.
+`"0.0.0.0:3000:3000"`; specs with an IP are used as is. Under host networking (rootless Docker, `network = "host"`,
 `--host-network` or `--port`) the container already shares the host's ports,
 so configured ports are skipped with a warning.
 
