@@ -69,7 +69,10 @@ def stage_codex_config(source, destination, allow_api_keys=False):
                 "Install it with: python3 -m pip install tomli"
             ) from None
     contents = source.read_text()
-    data = tomllib.loads(contents)
+    try:
+        data = tomllib.loads(contents)
+    except tomllib.TOMLDecodeError as error:
+        raise SystemExit(f"{source}: {error}") from None
     filtered = data if allow_api_keys else without_api_keys(data)
     if not allow_api_keys:
         # Codex custom providers also accept a literal bearer credential.
@@ -130,7 +133,8 @@ def main():
         stage_codex_config(Path(source), Path(destination), allow == "true")
         return
     try:
-        data = json.loads(Path(source).read_text())
+        # An empty file is a placeholder, not a malformed login.
+        data = json.loads(Path(source).read_text().strip() or "{}")
     except FileNotFoundError:
         data = {}
     except (OSError, ValueError):

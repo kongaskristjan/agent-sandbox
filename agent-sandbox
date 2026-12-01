@@ -8,8 +8,11 @@ export HOST_UID="$(id -u)"
 CONFIG_PY="$SCRIPT_DIR/sandbox-config.py"
 
 usage() {
-    echo "Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--agents|--opencode|--codex] [--api-keys] [--port <port>] [project-dir]"
+    echo "Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--api-keys] [--port <port>] [project-dir]"
     echo "       agent-sandbox config [--list]"
+    echo ""
+    echo "Starts the sandbox in a tmux session with a shell in the project; run"
+    echo "claude, opencode or codex there. They start with approvals off."
     echo ""
     echo "Commands:"
     echo "  config          Add, edit or delete profiles and pick the default"
@@ -22,16 +25,11 @@ usage() {
     echo "                  opt-in for rootful Docker)"
     echo "  --update        Refresh the agent binaries in the image (other layers"
     echo "                  stay cached); future runs reuse the refreshed layer"
-    echo "  --agents        Launch the background-agents view ('claude agents')"
-    echo "                  instead of an interactive session"
-    echo "  --opencode      Run opencode instead of the profile's default agent"
-    echo "  --codex         Run Codex using your host ChatGPT login and setup"
-    echo "                  (without these, the profile's default_agent runs)"
     echo "  --api-keys      Also forward stored API keys and ANTHROPIC_API_KEY /"
     echo "                  OPENAI_API_KEY (disabled by default)"
-    echo "  --port <port>   (--opencode only) Point opencode at an OpenAI-compatible"
-    echo "                  server running on the host at this port; auto-enables"
-    echo "                  host networking and auto-discovers its models"
+    echo "  --port <port>   Point opencode at an OpenAI-compatible server running"
+    echo "                  on the host at this port; auto-enables host networking"
+    echo "                  and auto-discovers its models"
     echo ""
     echo "Environment variables:"
     echo "  AGENT_SANDBOX_MODE=rootless|rootful   Override Docker mode auto-detection"
@@ -50,9 +48,6 @@ fi
 PROFILE=""
 HOST_NETWORK=false
 UPDATE=false
-AGENTS=false
-OPENCODE=false
-CODEX=false
 API_KEYS=false
 PORT=""
 PROJECT_DIR=""
@@ -71,11 +66,12 @@ while [ "$#" -gt 0 ]; do
             echo "Error: $1 was replaced by profiles (base = \"cuda\", the rust feature); run 'agent-sandbox config'." >&2
             exit 1
             ;;
+        --agents|--opencode|--codex)
+            echo "Error: $1 was removed. The sandbox always starts in tmux; run the agent there (claude, opencode, codex, or 'claude agents')." >&2
+            exit 1
+            ;;
         --host-network) HOST_NETWORK=true ;;
         --update) UPDATE=true ;;
-        --agents) AGENTS=true ;;
-        --opencode) OPENCODE=true ;;
-        --codex) CODEX=true ;;
         --api-keys) API_KEYS=true ;;
         --port)
             if [ "$#" -lt 2 ]; then
@@ -95,16 +91,6 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-if [ "$OPENCODE" = true ] && [ "$AGENTS" = true ]; then
-    echo "Error: --opencode and --agents select different agents; pick one." >&2
-    exit 1
-fi
-
-if [ "$CODEX" = true ] && { [ "$OPENCODE" = true ] || [ "$AGENTS" = true ]; }; then
-    echo "Error: --codex cannot be combined with --opencode or --agents." >&2
-    exit 1
-fi
-
 if [ -n "$PORT" ] && ! { [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; }; then
     echo "Error: --port must be a number between 1 and 65535 (got: $PORT)." >&2
     exit 1
@@ -115,7 +101,7 @@ PROJECT_DIR="$(cd "${PROJECT_DIR:-.}" && pwd)" || { echo "Error: no such project
 export PROJECT_DIR
 
 # Port of a host OpenAI-compatible server (--port); empty unless --port is
-# given. The entrypoint uses it (opencode only) to point opencode at
+# given. The entrypoint uses it to point opencode at
 # http://127.0.0.1:<port>/v1 over host networking, where 127.0.0.1 is the host.
 export OPENCODE_API_PORT="${PORT:-}"
 export OPENCODE_API_HOST="${OPENCODE_API_HOST:-127.0.0.1}"
@@ -156,37 +142,27 @@ fi
 AUTH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-sandbox-auth.XXXXXX")"
 trap 'rm -rf "$AUTH_DIR"' EXIT
 
-REQUESTED_AGENT=""
-[ "$OPENCODE" = true ] && REQUESTED_AGENT=opencode
-[ "$CODEX" = true ] && REQUESTED_AGENT=codex
-[ "$AGENTS" = true ] && REQUESTED_AGENT=agents
-PREPARE_ARGS=(prepare --project-dir "$PROJECT_DIR" --profile "$PROFILE" --agent "$REQUESTED_AGENT"
+PREPARE_ARGS=(prepare --project-dir "$PROJECT_DIR" --profile "$PROFILE"
               --mode "$MODE" --run-compose "$AUTH_DIR/run.yml" --env-out "$AUTH_DIR/profile.env")
 [ "$HOST_NETWORK" = true ] && PREPARE_ARGS+=(--host-network)
 
 # Resolves the profile (running the setup dialog on first use), generates its
-# Dockerfile and compose override, and sets SANDBOX_AGENT, RUN_ARGS,
-# PROFILE_COMPOSE and PROFILE_STATUS.
+# Dockerfile and compose override, and sets SANDBOX_AGENTS, PROFILE_COMPOSE
+# and PROFILE_STATUS.
 python3 "$CONFIG_PY" "${PREPARE_ARGS[@]}"
 # shellcheck source=/dev/null
 source "$AUTH_DIR/profile.env"
-export SANDBOX_AGENT
 
-if [ -n "$PORT" ] && [ "$SANDBOX_AGENT" != opencode ]; then
-    echo "Error: --port only applies to opencode (--opencode)." >&2
+if [ -n "$PORT" ] && [[ " $SANDBOX_AGENTS " != *" opencode "* ]]; then
+    echo "Error: --port needs opencode, which this profile does not install." >&2
     exit 1
 fi
 
-# Stage only the selected agent's credentials in private, read-only mounts.
-# Filtering must happen on the host: filtering after mounting would still
-# expose the original API keys to processes inside the sandbox.
-export CLAUDE_CREDENTIALS_FILE="$AUTH_DIR/claude-credentials.json"
-export CLAUDE_CONFIG_FILE="$AUTH_DIR/claude.json"
-export OPENCODE_AUTH_FILE="$AUTH_DIR/opencode-auth.json"
-export OPENCODE_CONFIG_FILE="$AUTH_DIR/opencode.json"
-export CODEX_AUTH_FILE="$AUTH_DIR/codex-auth.json"
-export CODEX_SETUP_DIR="$AUTH_DIR/codex-setup"
-mkdir -m 700 "$CODEX_SETUP_DIR"
+# Stage the login and config of every agent in the profile, one directory per
+# agent, in a private directory that is mounted read-only. Filtering must
+# happen on the host: filtering after mounting would still expose the original
+# API keys to processes inside the sandbox.
+export SANDBOX_AUTH_DIR="$AUTH_DIR/stage"
 export SANDBOX_API_KEYS="$API_KEYS"
 export SANDBOX_ANTHROPIC_API_KEY=""
 export SANDBOX_OPENAI_API_KEY=""
@@ -194,57 +170,67 @@ if [ "$API_KEYS" = true ]; then
     export SANDBOX_ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
     export SANDBOX_OPENAI_API_KEY="${OPENAI_API_KEY:-}"
 fi
-for f in "$CLAUDE_CREDENTIALS_FILE" "$CLAUDE_CONFIG_FILE" "$OPENCODE_AUTH_FILE" \
-         "$OPENCODE_CONFIG_FILE" "$CODEX_AUTH_FILE"; do
-    touch "$f"
-    chmod 600 "$f"
-done
 
+# stage_auth <kind> <host file> <staged file>: writes the staged file with
+# mode 0600, empty when the host has nothing to forward.
 stage_auth() {
     python3 "$SCRIPT_DIR/prepare-auth.py" "$1" "$2" "$3" "$API_KEYS"
 }
 
-if [ "$SANDBOX_AGENT" = codex ]; then
-    stage_auth codex "${CODEX_HOME:-$HOME/.codex}/auth.json" "$CODEX_AUTH_FILE"
-    stage_auth codex-setup "${CODEX_HOME:-$HOME/.codex}" "$CODEX_SETUP_DIR/codex"
-    if [ -d "$HOME/.agents/skills" ]; then
-        mkdir -p "$CODEX_SETUP_DIR/agents"
-        cp -RLp "$HOME/.agents/skills" "$CODEX_SETUP_DIR/agents/skills"
-    fi
-    if [ ! -s "$CODEX_AUTH_FILE" ] && [ -z "$SANDBOX_OPENAI_API_KEY" ]; then
-        echo "Warning: no host Codex ChatGPT login found; using any existing sandbox login."
-        echo "To forward a host login, run: codex -c 'cli_auth_credentials_store=\"file\"' login"
-        echo "API-key authentication requires --api-keys."
-    fi
-elif [ "$SANDBOX_AGENT" = opencode ]; then
-    stage_auth opencode "$HOME/.local/share/opencode/auth.json" "$OPENCODE_AUTH_FILE"
-    stage_auth config "$HOME/.config/opencode/opencode.json" "$OPENCODE_CONFIG_FILE"
-    if [ ! -s "$OPENCODE_AUTH_FILE" ] && [ -z "$SANDBOX_ANTHROPIC_API_KEY$SANDBOX_OPENAI_API_KEY" ]; then
-        echo "Warning: no opencode host login found. Log in interactively or use --api-keys."
-    fi
-else
-    CLAUDE_AUTH_SOURCE="$HOME/.claude/.credentials.json"
+# stage_<agent> <directory>: a missing host login is a warning, never an error.
+stage_claude() {
+    local source="$HOME/.claude/.credentials.json" keychain="$AUTH_DIR/keychain.json"
     if [ "$(uname -s)" = "Darwin" ] && [ -z "$SANDBOX_ANTHROPIC_API_KEY" ]; then
-        KEYCHAIN_CREDS="$AUTH_DIR/keychain.json"
         if (umask 077; security find-generic-password -s "Claude Code-credentials" -w \
-            > "$KEYCHAIN_CREDS" 2>/dev/null) && [ -s "$KEYCHAIN_CREDS" ]; then
-            CLAUDE_AUTH_SOURCE="$KEYCHAIN_CREDS"
+            > "$keychain" 2>/dev/null) && [ -s "$keychain" ]; then
+            source="$keychain"
         fi
     fi
-    stage_auth claude "$CLAUDE_AUTH_SOURCE" "$CLAUDE_CREDENTIALS_FILE"
-    stage_auth config "$HOME/.claude.json" "$CLAUDE_CONFIG_FILE"
-    if [ "$API_KEYS" = true ] && [ -z "$SANDBOX_ANTHROPIC_API_KEY" ] && [ ! -s "$CLAUDE_CREDENTIALS_FILE" ]; then
+    stage_auth claude "$source" "$1/credentials.json"
+    stage_auth config "$HOME/.claude.json" "$1/claude.json"
+    if [ "$API_KEYS" = true ] && [ -z "$SANDBOX_ANTHROPIC_API_KEY" ] && [ ! -s "$1/credentials.json" ]; then
         # Legacy Claude API billing config is only consulted with explicit opt-in.
         SANDBOX_ANTHROPIC_API_KEY="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("primaryApiKey", ""))' \
             "$HOME/.claude/config.json" 2>/dev/null || true)"
         export SANDBOX_ANTHROPIC_API_KEY
     fi
-    if [ -z "$SANDBOX_ANTHROPIC_API_KEY" ] && [ ! -s "$CLAUDE_CREDENTIALS_FILE" ]; then
-        echo "Error: no Claude subscription login found."
-        echo "Run 'claude' on the host to log in, or use --api-keys to forward API billing credentials."
-        exit 1
+    if [ ! -s "$1/credentials.json" ] && [ -z "$SANDBOX_ANTHROPIC_API_KEY" ]; then
+        echo "Warning: no Claude host login found; using any existing sandbox login." >&2
+        echo "Run 'claude' on the host to log in, or use --api-keys for API billing." >&2
     fi
-fi
+}
+
+stage_codex() {
+    local home="${CODEX_HOME:-$HOME/.codex}"
+    stage_auth codex "$home/auth.json" "$1/auth.json"
+    mkdir -m 700 "$1/setup"
+    if ! stage_auth codex-setup "$home" "$1/setup/codex"; then
+        rm -rf "$1/setup/codex"
+        echo "Warning: could not read the host Codex setup in $home; not forwarding it." >&2
+    fi
+    if [ -d "$HOME/.agents/skills" ]; then
+        mkdir -p "$1/setup/agents"
+        cp -RLp "$HOME/.agents/skills" "$1/setup/agents/skills"
+    fi
+    if [ ! -s "$1/auth.json" ] && [ -z "$SANDBOX_OPENAI_API_KEY" ]; then
+        echo "Warning: no Codex host ChatGPT login found; using any existing sandbox login." >&2
+        echo "To forward a host login, run: codex -c 'cli_auth_credentials_store=\"file\"' login" >&2
+    fi
+}
+
+stage_opencode() {
+    stage_auth opencode "$HOME/.local/share/opencode/auth.json" "$1/auth.json"
+    stage_auth config "$HOME/.config/opencode/opencode.json" "$1/opencode.json"
+    if [ ! -s "$1/auth.json" ] && [ -z "$SANDBOX_ANTHROPIC_API_KEY$SANDBOX_OPENAI_API_KEY" ]; then
+        echo "Warning: no opencode host login found; using any existing sandbox login." >&2
+    fi
+}
+
+mkdir -m 700 "$SANDBOX_AUTH_DIR"
+for agent in $SANDBOX_AGENTS; do
+    mkdir -m 700 "$SANDBOX_AUTH_DIR/$agent"
+    "stage_$agent" "$SANDBOX_AUTH_DIR/$agent"
+done
 
 # Optional non-auth bind mounts still need host placeholders.
 for f in "$HOME/.gitconfig" "$HOME/.config/pulse/cookie"; do
@@ -278,4 +264,4 @@ fi
 
 docker compose "${COMPOSE_FILES[@]}" build "${BUILD_ARGS[@]}"
 # --service-ports publishes the profile's ports, which `run` skips by default.
-docker compose "${COMPOSE_FILES[@]}" run --rm --service-ports agent-dev "${RUN_ARGS[@]}"
+docker compose "${COMPOSE_FILES[@]}" run --rm --service-ports agent-dev

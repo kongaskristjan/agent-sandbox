@@ -16,16 +16,12 @@ BASES = {
     "ubuntu": ("ubuntu:24.04", "Ubuntu 24.04 (CPU)"),
     "cuda": ("nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04", "CUDA 13 + cuDNN (NVIDIA GPU)"),
 }
-AGENTS = {
-    "claude": ("Claude Code", ["claude", "--dangerously-skip-permissions"]),
-    "opencode": ("opencode", ["opencode", "--auto"]),
-    "codex": ("Codex", ["codex", "--dangerously-bypass-approvals-and-sandbox",
-                        "-c", 'cli_auth_credentials_store="file"',
-                        "-c", 'projects."/workspace/project".trust_level="trusted"']),
-}
-AGENTS_VIEW = ["claude", "agents", "--dangerously-skip-permissions"]
+# Command -> label. An agent also needs agents/<name>.sh (install plus its
+# auto-approve config), stage_<name> in the wrapper, setup_<name> in the
+# entrypoint and its volumes in docker-compose.yml.
+AGENTS = {"claude": "Claude Code", "opencode": "opencode", "codex": "Codex"}
 NETWORKS = ("bridge", "host")
-PROFILE_KEYS = ("base", "features", "agents", "default_agent", "network", "ports")
+PROFILE_KEYS = ("base", "features", "agents", "network", "ports")
 PROJECT_KEYS = ("profile", "ports", "network")
 DEFAULT_FEATURES = ("python", "playwright")
 # Declared in docker-compose.yml; features can't reuse these names.
@@ -160,6 +156,9 @@ def check_profile(name, raw):
         raise ConfigError(f"{where}: profile names use lowercase letters, digits and '-'")
     if not isinstance(raw, dict):
         raise ConfigError(f"{where}: must be a table")
+    if "default_agent" in raw:
+        raise ConfigError(f"{where}: remove 'default_agent'. The sandbox now always starts "
+                          "in tmux, where you run any of the profile's agents by name.")
     check_unknown(where, raw, PROFILE_KEYS)
     profile = {
         "base": check_type(where, "base", raw.get("base", "ubuntu"), str),
@@ -176,10 +175,6 @@ def check_profile(name, raw):
     if unknown or not profile["agents"]:
         raise ConfigError(f"{where}: agents must be a non-empty subset of {', '.join(AGENTS)}")
     profile["agents"] = [a for a in AGENTS if a in profile["agents"]]
-    profile["default_agent"] = check_type(where, "default_agent",
-                                          raw.get("default_agent", profile["agents"][0]), str)
-    if profile["default_agent"] not in profile["agents"]:
-        raise ConfigError(f"{where}: default_agent must be one of its agents ({', '.join(profile['agents'])})")
     return profile
 
 
@@ -284,7 +279,7 @@ def render_dockerfile(profile, ordered):
         "# Each script is copied right before its RUN, so editing one only",
         "# rebuilds from that layer on.",
         "ARG SCRIPTS=/usr/local/lib/agent-sandbox/build",
-        "ENV NO_UPDATE_NOTIFIER=1",
+        "ENV NO_UPDATE_NOTIFIER=1 LANG=C.UTF-8",
         "",
         "COPY base/apt.sh $SCRIPTS/base/",
         " ".join(["RUN bash $SCRIPTS/base/apt.sh", *apt]),
@@ -311,13 +306,15 @@ def render_dockerfile(profile, ordered):
         lines += [f"COPY agents/{agent}.sh $SCRIPTS/agents/", f"RUN bash $SCRIPTS/agents/{agent}.sh"]
     lines += [
         "",
-        "COPY prepare-auth.py /usr/local/lib/agent-sandbox/prepare-auth.py",
+        f'ENV SANDBOX_AGENTS="{" ".join(profile["agents"])}"',
+        "COPY base/tmux.conf /etc/tmux.conf",
+        "COPY prepare-auth.py session.sh /usr/local/lib/agent-sandbox/",
         "COPY entrypoint.sh /entrypoint.sh",
-        "RUN chmod +x /entrypoint.sh",
+        "RUN chmod +x /entrypoint.sh /usr/local/lib/agent-sandbox/session.sh",
         "",
         "WORKDIR /workspace",
         'ENTRYPOINT ["/entrypoint.sh"]',
-        f"CMD {json.dumps(AGENTS[profile['default_agent']][1])}",
+        'CMD ["/usr/local/lib/agent-sandbox/session.sh"]',
     ]
     return "\n".join(lines) + "\n"
 
@@ -391,11 +388,10 @@ def generate(name, profile, features):
     files = {
         "Dockerfile": render_dockerfile(profile, ordered).encode(),
         "compose.yml": yaml_text(render_compose(name, profile, ordered, directory)).encode(),
-        "base/apt.sh": (ROOT / "base/apt.sh").read_bytes(),
-        "base/node.sh": (ROOT / "base/node.sh").read_bytes(),
-        "entrypoint.sh": (ROOT / "entrypoint.sh").read_bytes(),
-        "prepare-auth.py": (ROOT / "prepare-auth.py").read_bytes(),
     }
+    for relative in ("base/apt.sh", "base/node.sh", "base/tmux.conf", "entrypoint.sh",
+                     "session.sh", "prepare-auth.py"):
+        files[relative] = (ROOT / relative).read_bytes()
     for agent in profile["agents"]:
         files[f"agents/{agent}.sh"] = (ROOT / "agents" / f"{agent}.sh").read_bytes()
     for feature in ordered:
@@ -428,14 +424,6 @@ def select_profile(config, project, flag):
     return name
 
 
-def select_agent(name, profile, requested):
-    agent = "claude" if requested == "agents" else requested or profile["default_agent"]
-    if agent not in profile["agents"]:
-        raise ConfigError(f"profile '{name}' does not install {agent} (it has: "
-                          f"{', '.join(profile['agents'])}). Add it with 'agent-sandbox config'.")
-    return agent, AGENTS_VIEW if requested == "agents" else AGENTS[agent][1]
-
-
 def render_run_override(network, ports, mode):
     service = {}
     if mode == "rootless" or network == "host":
@@ -461,7 +449,6 @@ def prepare(args):
     project = load_project(args.project_dir)
     name = select_profile(config, project, args.profile)
     profile = config["profiles"][name]
-    agent, command = select_agent(name, profile, args.agent)
     profile_compose = generate(name, profile, load_features())
     network = "host" if args.host_network else project.get("network", profile["network"])
     ports = profile["ports"] + project.get("ports", [])
@@ -471,12 +458,11 @@ def prepare(args):
         status.append("cuda")
     if network == "host" and args.mode == "rootful":
         status.append("host networking")
-    values = {"SANDBOX_AGENT": agent, "PROFILE_COMPOSE": str(profile_compose),
+    values = {"SANDBOX_AGENTS": " ".join(profile["agents"]), "PROFILE_COMPOSE": str(profile_compose),
               "PROFILE_STATUS": ", ".join(status)}
     with open(args.env_out, "w") as stream:
         for key, value in values.items():
             stream.write(f"{key}={shlex.quote(value)}\n")
-        stream.write(f"RUN_ARGS=({' '.join(map(shlex.quote, command))})\n")
 
 
 # Interactive dialog -------------------------------------------------------
@@ -564,7 +550,7 @@ def edit_profile(config, features, name=None):
             else:
                 break
         current = {"base": "ubuntu", "features": [f for f in DEFAULT_FEATURES if f in features],
-                   "agents": list(AGENTS), "default_agent": "claude", "network": "bridge", "ports": []}
+                   "agents": list(AGENTS), "network": "bridge", "ports": []}
     else:
         current = config["profiles"][name]
     profile = {"base": choose("Base image:", [(k, v[1]) for k, v in BASES.items()], current["base"])}
@@ -574,15 +560,11 @@ def edit_profile(config, features, name=None):
     else:
         profile["features"] = []
     while True:
-        agents = select_items("Agents", [(k, v[0]) for k, v in AGENTS.items()], current["agents"])
+        agents = select_items("Agents", list(AGENTS.items()), current["agents"])
         if agents:
             break
         print("  Select at least one agent.")
     profile["agents"] = agents
-    default_agent = current["default_agent"] if current["default_agent"] in agents else agents[0]
-    if len(agents) > 1:
-        default_agent = choose("Default agent:", [(a, a) for a in agents], default_agent)
-    profile["default_agent"] = default_agent
     profile["network"] = choose("Network:", [(n, n) for n in NETWORKS], current["network"])
     profile["ports"] = ask_ports(current["ports"])
     config["profiles"][name] = profile
@@ -597,11 +579,10 @@ def edit_profile(config, features, name=None):
 def describe(config):
     lines = []
     for name, profile in config["profiles"].items():
-        agents = [a + (" (default)" if a == profile["default_agent"] else "") for a in profile["agents"]]
         lines += [f"{'*' if name == config['default'] else ' '} {name}",
                   f"    base: {profile['base']}   network: {profile['network']}",
                   f"    features: {', '.join(profile['features']) or '-'}",
-                  f"    agents: {', '.join(agents)}",
+                  f"    agents: {', '.join(profile['agents'])}",
                   f"    ports: {' '.join(map(str, profile['ports'])) or '-'}"]
     return "\n".join(lines)
 
@@ -661,7 +642,6 @@ def main():
     prep = commands.add_parser("prepare", help="(internal) generate the profile for a run")
     prep.add_argument("--project-dir", required=True)
     prep.add_argument("--profile", default="")
-    prep.add_argument("--agent", default="", choices=["", "agents", *AGENTS])
     prep.add_argument("--mode", required=True, choices=["rootful", "rootless"])
     prep.add_argument("--host-network", action="store_true")
     prep.add_argument("--run-compose", required=True)

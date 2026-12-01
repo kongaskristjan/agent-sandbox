@@ -3,7 +3,7 @@
 set -euo pipefail
 apt-get update
 apt-get install -y \
-    git git-lfs curl wget sudo gosu acl \
+    git git-lfs curl wget sudo gosu acl tmux \
     build-essential cmake \
     sox libsox-fmt-all alsa-utils pulseaudio-utils libasound2-plugins \
     "$@"

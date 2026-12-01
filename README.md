@@ -1,13 +1,13 @@
 # agent-sandbox
 
-A Docker-based sandbox for running Claude Code, OpenCode, or Codex with automatic approvals inside the container. Images are built from machine-local **profiles** that combine a base (Ubuntu or CUDA), **features** (Python, Rust, TypeScript, Playwright, or your own), and the agents you use.
+A Docker-based sandbox that boots into a tmux session where Claude Code, opencode and Codex run with automatic approvals. Images are built from machine-local **profiles** that combine a base (Ubuntu or CUDA), **features** (Python, Rust, TypeScript, Playwright, or your own), and the agents you use.
 
 ## What it does
 
-- Runs Claude Code, OpenCode, or Codex inside a Docker container
+- Starts a Docker container in a tmux session with a shell in your project; run `claude`, `opencode` or `codex` there, side by side if you like
 - Builds one image per profile; a configuration dialog creates the first profile on first run
 - Bind-mounts your project directory so you can edit files from both host (VS Code) and container (Claude Code)
-- Forwards your selected agent's subscription login (including Codex ChatGPT login); API keys require `--api-keys`
+- Forwards the subscription login of every agent in the profile (including the Codex ChatGPT login); API keys require `--api-keys`
 - Shares your personal skills (`~/.claude/skills`), so they work inside and outside the sandbox
 - Enables voice mode (`/voice`) via PulseAudio/PipeWire passthrough
 - Auto-rebuilds the container image on each run
@@ -18,7 +18,7 @@ A Docker-based sandbox for running Claude Code, OpenCode, or Codex with automati
 - Linux with Docker installed (rootless or rootful), or macOS with Docker Desktop
 - NVIDIA GPU with [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) (only for profiles with `base = "cuda"`)
 - Python 3 on the host (with `tomli` installed on Python older than 3.11 for reading the profile config and Codex TOML configuration)
-- Your chosen agent logged in on the host, or an API key with explicit `--api-keys` opt-in
+- The agents you use logged in on the host (you can also log in inside the sandbox), or an API key with explicit `--api-keys` opt-in
 - PulseAudio or PipeWire (for voice mode)
 
 On Python older than 3.11, install the TOML parser with
@@ -50,7 +50,7 @@ profile that mounts them. Volumes from the project's former name
 ## Usage
 
 ```bash
-# Run the default profile's default agent in the current directory
+# Start the default profile's sandbox for the current directory
 ~/agent-sandbox/agent-sandbox
 
 # Run in a specific project
@@ -59,16 +59,12 @@ profile that mounts them. Volumes from the project's former name
 # Use another profile
 ~/agent-sandbox/agent-sandbox -p gpu ~/projects/my-dl-project
 
-# Run opencode or Codex instead of the profile's default agent
-~/agent-sandbox/agent-sandbox --opencode ~/projects/my-project
-~/agent-sandbox/agent-sandbox --codex ~/projects/my-project
-
 # Explicitly opt in to API-key forwarding
-~/agent-sandbox/agent-sandbox --codex --api-keys ~/projects/my-project
+~/agent-sandbox/agent-sandbox --api-keys ~/projects/my-project
 
 # Point opencode at an OpenAI-compatible server on the host (e.g. a local
 # 'openai serve' on port 8080) instead of a hosted provider
-~/agent-sandbox/agent-sandbox --opencode --port 8080 ~/projects/my-project
+~/agent-sandbox/agent-sandbox --port 8080 ~/projects/my-project
 
 # Enable host networking (rootful Docker only — always on for rootless)
 ~/agent-sandbox/agent-sandbox --host-network ~/projects/my-project
@@ -80,7 +76,32 @@ profile that mounts them. Volumes from the project's former name
 
 The wrapper auto-detects whether Docker is rootless or rootful and prints the detected mode and profile at startup. Use `--host-network` when you need the container to access services on localhost (e.g., a dev server on port 8080).
 
-Claude Code starts with `--dangerously-skip-permissions`, opencode with `--auto`, and Codex with `--dangerously-bypass-approvals-and-sandbox` inside the container. Docker provides the isolation boundary. Your project files are mounted at `/workspace/project`.
+Your project files are mounted at `/workspace/project`.
+
+### The tmux session
+
+tmux is the only way into a sandbox. Every run opens one tmux window with a
+bash prompt in `/workspace/project` and a hint listing the profile's agents;
+nothing is launched for you. Type `claude`, `opencode` or `codex`, open more
+windows with `Ctrl-b c`, and exit the last window to stop the sandbox.
+
+`base/tmux.conf` is installed as `/etc/tmux.conf`: mouse support, a 50,000
+line scrollback, true color and the default `Ctrl-b` prefix.
+
+The agents need no flags to run without approval prompts; Docker provides the
+isolation boundary. Each install script in `agents/` writes a system-level
+config into the image, so nothing in your forwarded or persisted agent config
+is edited:
+
+| Agent | File | Same as |
+| --- | --- | --- |
+| Claude Code | `/etc/claude-code/managed-settings.json` (bypass mode, confirmation dialog pre-accepted) | `claude --dangerously-skip-permissions` |
+| opencode | `/etc/opencode/opencode.json` (allows what opencode asks about by default) | `opencode --auto` |
+| Codex | `/etc/codex/managed_config.toml` (no approvals, no Codex sandbox, file login storage, trusted project) | `codex --dangerously-bypass-approvals-and-sandbox` |
+
+These files override your own agent config. One difference from
+`opencode --auto`: an explicit `"ask"` rule in your opencode config still
+prompts.
 
 ### Profiles
 
@@ -95,13 +116,12 @@ default = "dev"
 base = "ubuntu"                 # or "cuda" (NVIDIA GPU passthrough)
 features = ["python", "rust", "node-ts", "playwright"]
 agents = ["claude", "opencode", "codex"]  # installed agents, at least one
-default_agent = "claude"        # runs when no agent flag is given
 network = "bridge"              # or "host"
 ports = [3000, "5173:5173"]     # published on 127.0.0.1; 3000 means 3000:3000
 ```
 
 Every key except the table name is optional; the defaults are `ubuntu`, no
-features, all agents, the first agent, `bridge` and no ports.
+features, all agents, `bridge` and no ports.
 
 The profile for a run is, in order: `-p/--profile <name>`, the `profile` key
 of `<project-dir>/.agent-sandbox.toml`, then `default`. That per-project file
@@ -112,9 +132,6 @@ profile = "gpu"
 ports = [8080]      # added to the profile's ports
 network = "host"    # replaces the profile's network
 ```
-
-`--opencode`, `--codex` and `--agents` pick an agent at run time; asking for an
-agent the profile doesn't install is an error.
 
 Ports are published with `docker compose run --service-ports` and bind to
 `127.0.0.1` only: `3000` becomes `127.0.0.1:3000:3000` and `"8080:3000"` becomes
@@ -169,19 +186,24 @@ Subscription/OAuth logins transfer by default. **API keys do not**: exporting
 `--api-keys` to forward those variables and stored API-key credentials. This
 opt-in applies to all three agents, including Claude's legacy `primaryApiKey`.
 
-The wrapper stages only the selected agent's auth/config in private temporary
-storage (auth and config files use `0600`) and mounts those copies read-only.
-It filters API-key auth entries and API-key fields in JSON and Codex TOML config
-before Docker can access them, then removes the temporary files on exit.
-Host auth/config files are not modified.
+The wrapper stages the auth/config of every agent in the profile (and of no
+other agent) in private temporary storage (auth and config files use `0600`)
+and mounts that directory read-only at `/tmp/host-auth`. It filters API-key
+auth entries and API-key fields in JSON and Codex TOML config before Docker
+can access them, then removes the temporary files on exit. Host auth/config
+files are not modified.
 Use the wrapper rather than invoking Compose directly so this staging happens.
 
-**Claude Code** (default): Run `claude` on the host and complete the subscription
+A missing host login is never fatal: the wrapper prints a warning, a login
+made inside the sandbox earlier is kept, and you can log in from the tmux
+shell.
+
+**Claude Code**: Run `claude` on the host and complete the subscription
 login. On macOS, the wrapper exports the `Claude Code-credentials` login Keychain
 item to its private temporary directory; expect a Keychain prompt on first use.
 With `--api-keys`, `ANTHROPIC_API_KEY` can be used instead.
 
-**Codex** (`--codex`): The wrapper forwards the ChatGPT login tokens from
+**Codex**: The wrapper forwards the ChatGPT login tokens from
 `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`). It excludes the
 `OPENAI_API_KEY` field by default, including when the file also contains OAuth
 tokens. Codex runs with file-based credential storage and a trusted
@@ -191,49 +213,47 @@ startup; if none is available, an existing sandbox login is retained. Token
 refreshes inside the sandbox stay in that volume and are not written back to
 the host.
 
-Each `--codex` launch also copies setup from `$CODEX_HOME` (default `~/.codex`):
+Each start also copies setup from `$CODEX_HOME` (default `~/.codex`):
 top-level TOML files (including `config.toml` and named profiles), `AGENTS.md`,
 `AGENTS.override.md`, `instructions.md`, and the `agents`, `skills`, `rules`, and
 `prompts` directories. Personal skills from `~/.agents/skills` are copied to
 the same location under the container user's home. Skill symlinks are
 dereferenced so their contents are available inside the sandbox.
 
-Host setup overwrites matching sandbox files on each launch; files that exist
+Host setup overwrites matching sandbox files on each start; files that exist
 only in the sandbox are retained. Host sessions, history, logs, and caches are
 not copied. The copies are owned by the container user, and changes stay inside
 the sandbox. API-key fields and literal provider `experimental_bearer_token`
 values in configuration require `--api-keys`; they are also stripped from
 retained sandbox configuration on runs without that option. Custom MCP
 executables and absolute paths in copied configuration must be available inside
-the container.
+the container. A host `config.toml` that does not parse is skipped with a
+warning.
 
 If your host login is stored only in an OS keyring, create a file-based login
 first (see [Codex authentication](https://learn.chatgpt.com/docs/auth)):
 
 ```bash
 codex -c 'cli_auth_credentials_store="file"' login
-agent-sandbox --codex
 ```
 
-A missing Codex login is not fatal: you can also log in inside the container.
 With `--api-keys`, a forwarded `OPENAI_API_KEY` takes precedence over the copied
 ChatGPT login.
 
-**opencode** (`--opencode`): OAuth entries from
+**opencode**: OAuth entries from
 `~/.local/share/opencode/auth.json` are forwarded. API-key entries require
 `--api-keys`, as do `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Its JSON config at
 `~/.config/opencode/opencode.json` is forwarded with API-key fields removed by
-default. State persists in the `opencode-data` volume. A missing host login is
-not fatal; opencode can log in interactively inside the container.
+default. State persists in the `opencode-data` volume.
 
 **`--port <port>`** points opencode at an OpenAI-compatible server running on the
 host (for example a local `openai serve`) instead of a hosted provider. The
 wrapper auto-enables host networking so the container can reach the host, and the
 entrypoint merges a `local` provider into opencode's config targeting
 `http://127.0.0.1:<port>/v1`, auto-discovering the server's models from
-`/v1/models` and pre-selecting the first one so `--auto` starts without a prompt
-(a user-set `model` in the forwarded config is left alone). It's opencode-only:
-passing `--port` without `--opencode` is an error. Override the target host with
+`/v1/models` and pre-selecting the first one so opencode starts without a model
+prompt (a user-set `model` in the forwarded config is left alone). It is an error
+if the profile does not install opencode. Override the target host with
 `OPENCODE_API_HOST` (default `127.0.0.1`, correct under host networking).
 
 ### Voice mode
@@ -339,8 +359,11 @@ Files are bind-mounted, so you can:
 ### Options
 
 ```
-Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--agents|--opencode|--codex] [--api-keys] [--port <port>] [project-dir]
+Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--api-keys] [--port <port>] [project-dir]
        agent-sandbox config [--list]
+
+Starts the sandbox in a tmux session with a shell in the project; run
+claude, opencode or codex there. They start with approvals off.
 
 Commands:
   config          Add, edit or delete profiles and pick the default
@@ -353,16 +376,11 @@ Options:
                   opt-in for rootful Docker)
   --update        Refresh the agent binaries in the image (other layers
                   stay cached); future runs reuse the refreshed layer
-  --agents        Launch the background-agents view ('claude agents')
-                  instead of an interactive session
-  --opencode      Run opencode instead of the profile's default agent
-  --codex         Run Codex using your host ChatGPT login and setup
-                  (without these, the profile's default_agent runs)
   --api-keys      Also forward stored API keys and ANTHROPIC_API_KEY /
                   OPENAI_API_KEY (disabled by default)
-  --port <port>   (opencode only) Point opencode at an OpenAI-compatible
-                  server running on the host at this port; auto-enables
-                  host networking and auto-discovers its models
+  --port <port>   Point opencode at an OpenAI-compatible server running
+                  on the host at this port; auto-enables host networking
+                  and auto-discovers its models
 
 Environment variables:
   AGENT_SANDBOX_MODE=rootless|rootful   Override Docker mode auto-detection
@@ -417,7 +435,7 @@ Every image:
 
 - Ubuntu 24.04 (`base = "ubuntu"`) or CUDA 13.0 + cuDNN on Ubuntu 24.04 (`base = "cuda"`)
 - Node.js 22
-- git, git-lfs, curl, wget, build-essential, cmake, audio tools for voice mode
+- tmux, git, git-lfs, curl, wget, build-essential, cmake, audio tools for voice mode
 - The profile's agents: Claude Code (native binary with voice support),
   opencode (native binary), Codex (`@openai/codex`)
 - The profile's features (see [Features](#features))
@@ -431,9 +449,10 @@ NodeSource `nodejs` package; the `python` feature adds pip, venv and uv.
 ├── agent-sandbox               # Wrapper: flags, credential staging, Docker mode detection
 ├── sandbox-config.py           # Profiles: config dialog, selection, Dockerfile/Compose generation
 ├── prepare-auth.py             # Host-side login staging and API-key filtering
-├── entrypoint.sh               # Permission setup, auth forwarding, ALSA→PulseAudio routing, CUDA MPS
-├── base/                       # Install steps every image runs (apt, Node.js)
-├── agents/                     # One install script per agent
+├── entrypoint.sh               # Permission setup, per-agent auth forwarding, ALSA→PulseAudio routing, CUDA MPS
+├── session.sh                  # The tmux session a sandbox boots into
+├── base/                       # Install steps every image runs (apt, Node.js) and tmux.conf
+├── agents/                     # One script per agent: install plus auto-approve config
 ├── features/                   # Built-in features (install.sh + feature.toml)
 ├── docker-compose.yml          # Shared configuration (mounts, env, agent volumes)
 ├── docker-compose.rootless.yml # Rootless override: host networking

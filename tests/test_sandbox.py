@@ -65,7 +65,6 @@ network = "host"
 
 [profiles.oc]
 agents = ["claude", "opencode"]
-default_agent = "opencode"
 '''
 
 
@@ -180,7 +179,8 @@ class ProfileTests(unittest.TestCase):
         self.assertIn("FROM nvidia/cuda:", dockerfile)
         self.assertIn("RUN bash $SCRIPTS/base/apt.sh libssl-dev pkg-config python3 zlib1g-dev\n", dockerfile)
         self.assertIn('ENV A="say \\"hi\\""\n', dockerfile)
-        self.assertIn('CMD ["claude", "--dangerously-skip-permissions"]', dockerfile)
+        self.assertIn('ENV SANDBOX_AGENTS="claude codex"\n', dockerfile)
+        self.assertIn('CMD ["/usr/local/lib/agent-sandbox/session.sh"]', dockerfile)
         self.assertEqual((path.parent / "features/python/install.sh").read_text(), "echo user\n")
         compose = json.loads(path.read_text().split("\n", 1)[1])
         service = compose["services"]["agent-dev"]
@@ -196,7 +196,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_invalid_profiles_are_rejected(self):
         for raw, message in (({"agents": []}, "non-empty"),
-                             ({"agents": ["claude"], "default_agent": "codex"}, "default_agent"),
+                             ({"default_agent": "claude"}, "always starts in tmux"),
                              ({"gpu": True}, "unknown key"), ({"ports": ["x"]}, "invalid port")):
             with self.subTest(raw=raw), self.assertRaisesRegex(profiles.ConfigError, message):
                 profiles.check_profile("p", raw)
@@ -217,8 +217,8 @@ class ProfileTests(unittest.TestCase):
 
     def test_dialog_creates_and_edits_profile(self):
         self.feature("zz-tools", 'description = "my user tools"\n')
-        # name, cuda base, playwright/rust, claude/codex, codex default, host, ports
-        output = self.config(stdin="dev\n2\n 2 , 4 \n1,3\n2\n2\n3000 5173:5173\n")
+        # name, cuda base, playwright/rust, claude/codex, host, ports
+        output = self.config(stdin="dev\n2\n 2 , 4 \n1,3\n2\n3000 5173:5173\n")
         self.assertIn("my user tools", output)
         self.assertIn("Ports let your computer access services running inside the sandbox", output)
         self.assertIn("web app or development server", output)
@@ -231,10 +231,10 @@ class ProfileTests(unittest.TestCase):
         path = self.base / "config/agent-sandbox/config.toml"
         expected = {"default": "dev", "profiles": {"dev": {
             "base": "cuda", "features": ["playwright", "rust"], "agents": ["claude", "codex"],
-            "default_agent": "codex", "network": "host", "ports": [3000, "5173:5173"]}}}
+            "network": "host", "ports": [3000, "5173:5173"]}}}
         self.assertEqual(tomllib.loads(path.read_text()), expected)
         # Menu: edit profile 1, keep every pre-filled answer except clearing the ports.
-        output = self.config(stdin="2\n1\n\n\n\n\n\nnone\n5\n")
+        output = self.config(stdin="2\n1\n\n\n\n\nnone\n5\n")
         self.assertIn('Ports [3000 5173:5173] (Enter keeps current ports; "none" clears):', output)
         expected["profiles"]["dev"]["ports"] = []
         self.assertEqual(tomllib.loads(path.read_text()), expected)
@@ -318,19 +318,15 @@ import json, os, pathlib, sys
 if "build" in sys.argv:
     pathlib.Path(os.environ["CAPTURE"]).with_suffix(".build.json").write_text(json.dumps(sys.argv[1:]))
 if "run" in sys.argv:
-    names = ["CLAUDE_CREDENTIALS_FILE", "CLAUDE_CONFIG_FILE", "OPENCODE_AUTH_FILE",
-             "OPENCODE_CONFIG_FILE", "CODEX_AUTH_FILE"]
-    paths = {key: os.environ[key] for key in names}
+    stage = pathlib.Path(os.environ["SANDBOX_AUTH_DIR"])
+    staged = {str(path.relative_to(stage)): path for path in stage.rglob("*") if path.is_file()}
     files = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == "-f"]
-    data = {"args": sys.argv[1:], "paths": paths,
+    data = {"args": sys.argv[1:], "stage": str(stage),
             "compose": [pathlib.Path(path).read_text() for path in files],
-            "files": {key: pathlib.Path(path).read_text() for key, path in paths.items()},
-            "modes": {key: pathlib.Path(path).stat().st_mode & 0o777 for key, path in paths.items()},
+            "files": {name: path.read_text() for name, path in staged.items()},
+            "modes": {name: path.stat().st_mode & 0o777 for name, path in staged.items()},
+            "links": [str(path) for path in stage.rglob("*") if path.is_symlink()],
             "env": dict(os.environ)}
-    setup = pathlib.Path(os.environ["CODEX_SETUP_DIR"])
-    data["setup"] = {str(path.relative_to(setup)): path.read_text()
-                     for path in setup.rglob("*") if path.is_file()}
-    data["setup_links"] = [str(path) for path in setup.rglob("*") if path.is_symlink()]
     pathlib.Path(os.environ["CAPTURE"]).write_text(json.dumps(data))
 ''')
 
@@ -360,31 +356,40 @@ if "run" in sys.argv:
     def run_override(self, data):
         return json.loads(data["compose"][-1].split("\n", 1)[1])["services"]["agent-dev"]
 
-    def test_codex_launch_private_staging_and_cleanup(self):
-        data = self.launch("--codex")
-        self.assertIn("--dangerously-bypass-approvals-and-sandbox", data["args"])
-        self.assertEqual(data["env"]["SANDBOX_AGENT"], "codex")
+    def test_every_profile_agent_is_staged_privately_and_cleaned_up(self):
+        data = self.launch()
+        self.assertEqual(data["args"][-1], "agent-dev")
         self.assertEqual(data["env"]["SANDBOX_ANTHROPIC_API_KEY"], "")
         self.assertEqual(data["env"]["SANDBOX_OPENAI_API_KEY"], "")
-        self.assertEqual(json.loads(data["files"]["CODEX_AUTH_FILE"])["tokens"], LOGIN["tokens"])
-        self.assertNotIn("stored-api-secret", str(data["files"]))
-        self.assertEqual(data["files"]["CLAUDE_CREDENTIALS_FILE"], "")
-        self.assertEqual(data["files"]["OPENCODE_AUTH_FILE"], "")
-        self.assertTrue(all(mode == 0o600 for mode in data["modes"].values()))
-        self.assertTrue(all(not Path(path).exists() for path in data["paths"].values()))
+        files = data["files"]
+        self.assertEqual(json.loads(files["codex/auth.json"])["tokens"], LOGIN["tokens"])
+        self.assertEqual(json.loads(files["claude/credentials.json"]),
+                         {"claudeAiOauth": {"accessToken": "claude-oauth"}})
+        self.assertEqual(json.loads(files["opencode/auth.json"]),
+                         {"anthropic": {"type": "oauth", "access": "opencode-oauth"}})
+        self.assertNotIn("secret", str(files))
+        self.assertTrue(all(mode == 0o600 for name, mode in data["modes"].items()
+                            if name.endswith(".json")))
+        self.assertFalse(Path(data["stage"]).exists())
+        self.assertFalse(list(self.base.glob("agent-sandbox-auth.*")))
         self.assertEqual(json.loads((self.host / "custom codex/auth.json").read_text()), LOGIN)
+
+    def test_agents_outside_the_profile_are_not_staged(self):
+        files = self.launch("-p", "gpu")["files"]
+        self.assertEqual(sorted(files), ["claude/claude.json", "claude/credentials.json"])
 
     def test_default_codex_home(self):
         del self.env["CODEX_HOME"]
         self.write(self.host / ".codex/auth.json", LOGIN)
         (self.host / ".codex/config.toml").write_text('model = "default-home-model"\n')
-        data = self.launch("--codex")
-        self.assertIn("oauth-access", data["files"]["CODEX_AUTH_FILE"])
-        self.assertIn("default-home-model", data["setup"]["codex/config.toml"])
+        files = self.launch()["files"]
+        self.assertIn("oauth-access", files["codex/auth.json"])
+        self.assertIn("default-home-model", files["codex/setup/codex/config.toml"])
 
     def test_codex_setup_is_copied_and_filtered(self):
-        data = self.launch("--codex")
-        setup = data["setup"]
+        data = self.launch()
+        setup = {name[len("codex/setup/"):]: text for name, text in data["files"].items()
+                 if name.startswith("codex/setup/")}
         config = tomllib.loads(setup["codex/config.toml"])
         self.assertEqual(config["profiles"]["work"]["model"], "work-model")
         self.assertEqual(config["mcp_servers"]["example"]["env"], {"NORMAL_SETTING": "keep-me"})
@@ -394,32 +399,31 @@ if "run" in sys.argv:
         self.assertIn("prefix_rule", setup["codex/rules/default.rules"])
         self.assertEqual(setup["codex/skills/linked/SKILL.md"], "Shared skill\n")
         self.assertEqual(setup["agents/skills/example/SKILL.md"], "Shared skill\n")
-        self.assertFalse(data["setup_links"])
-        self.assertNotIn("secret", str(setup))
+        self.assertFalse(data["links"])
         self.assertNotIn("private", str(setup))
         self.assertNotIn("codex/auth.json", setup)
-        self.assertFalse(Path(data["env"]["CODEX_SETUP_DIR"]).exists())
         self.assertEqual((self.setup / "config.toml").read_text(), CONFIG)
 
     def test_missing_codex_setup_leaves_host_untouched(self):
         missing = self.host / "missing codex"
         self.env["CODEX_HOME"] = str(missing)
-        data = self.launch("--codex")
+        files = self.launch()["files"]
         self.assertFalse(missing.exists())
-        self.assertFalse(any(path.startswith("codex/") for path in data["setup"]))
+        self.assertFalse(any(name.startswith("codex/setup/codex/") for name in files))
 
-    def test_malformed_codex_config_fails_before_docker(self):
+    def test_malformed_codex_config_is_not_forwarded(self):
         (self.setup / "config.toml").write_text("[broken")
-        self.launch("--codex", success=False)
-        self.assertFalse(list(self.base.glob("agent-sandbox-auth.*")))
+        data = self.launch()
+        self.assertIn("could not read the host Codex setup", data["stderr"])
+        self.assertFalse(any(name.startswith("codex/setup/codex/") for name in data["files"]))
 
     def test_api_keys_require_opt_in(self):
-        data = self.launch("--codex", "--api-keys")
-        self.assertEqual(json.loads(data["files"]["CODEX_AUTH_FILE"]), LOGIN)
+        data = self.launch("--api-keys")
+        self.assertEqual(json.loads(data["files"]["codex/auth.json"]), LOGIN)
         self.assertEqual(data["env"]["SANDBOX_OPENAI_API_KEY"], "environment-openai-secret")
-        self.assertEqual(data["setup"]["codex/config.toml"], CONFIG)
+        self.assertEqual(data["files"]["codex/setup/codex/config.toml"], CONFIG)
 
-    def test_missing_malformed_and_api_only_codex_login(self):
+    def test_missing_malformed_and_api_only_logins_only_warn(self):
         path = self.host / "custom codex/auth.json"
         for contents in (None, "{bad json", '{"OPENAI_API_KEY": "secret"}'):
             with self.subTest(contents=contents):
@@ -427,28 +431,25 @@ if "run" in sys.argv:
                     path.unlink()
                 else:
                     path.write_text(contents)
-                self.assertEqual(self.launch("--codex")["files"]["CODEX_AUTH_FILE"], "")
+                self.assertEqual(self.launch()["files"]["codex/auth.json"], "")
+        (self.host / ".claude/.credentials.json").unlink()
+        (self.host / ".local/share/opencode/auth.json").unlink()
+        data = self.launch()
+        for agent in ("Claude", "Codex", "opencode"):
+            self.assertIn(f"Warning: no {agent} host", data["stderr"])
 
-    def test_conflicting_options(self):
-        for args in (("--codex", "--opencode"), ("--codex", "--agents"),
-                     ("--codex", "--port", "8080"), ("--port", "8080"), ("--bogus",)):
-            with self.subTest(args=args):
-                self.launch(*args, success=False)
+    def test_removed_flags_explain_their_replacement(self):
+        for flags, message in ((("--gpu", "--rust"), "replaced by profiles"),
+                               (("--codex", "--opencode", "--agents"), "always starts in tmux")):
+            for flag in flags:
+                self.assertIn(message, self.launch(flag, success=False).stderr)
+        self.launch("--bogus", success=False)
 
-    def test_removed_image_flags_point_to_profiles(self):
-        for flag in ("--gpu", "--rust"):
-            self.assertIn("replaced by profiles", self.launch(flag, success=False).stderr)
-
-    def test_agent_must_be_installed_in_profile(self):
-        result = self.launch("-p", "gpu", "--codex", success=False)
-        self.assertIn("profile 'gpu' does not install codex", result.stderr)
-        self.assertEqual(self.launch("-p", "gpu")["env"]["SANDBOX_AGENT"], "claude")
-
-    def test_default_agent_and_port_without_flag(self):
+    def test_port_needs_opencode_and_host_networking(self):
         data = self.launch("-p", "oc", "--port", "8080")
-        self.assertEqual(data["env"]["SANDBOX_AGENT"], "opencode")
-        self.assertEqual(data["args"][-2:], ["opencode", "--auto"])
+        self.assertEqual(data["env"]["OPENCODE_API_PORT"], "8080")
         self.assertEqual(self.run_override(data), {"network_mode": "host"})
+        self.assertIn("needs opencode", self.launch("-p", "gpu", "--port", "8080", success=False).stderr)
 
     def test_profile_precedence_and_project_file(self):
         project = self.host / ".agent-sandbox.toml"
@@ -473,20 +474,11 @@ if "run" in sys.argv:
         result = self.launch(success=False)
         self.assertIn("Run 'agent-sandbox config' in a terminal", result.stderr)
 
-    def test_claude_and_opencode_defaults(self):
-        for args, agent in (((), "claude"), (("--agents",), "claude"), (("--opencode",), "opencode")):
-            with self.subTest(agent=agent, args=args):
-                data = self.launch(*args)
-                self.assertEqual(data["env"]["SANDBOX_AGENT"], agent)
-                self.assertNotIn("secret", str(data["files"]))
-                self.assertEqual(data["files"]["CODEX_AUTH_FILE"], "")
-                self.assertEqual(data["setup"], {})
-
     def test_legacy_claude_key_is_opt_in(self):
         (self.host / ".claude/.credentials.json").unlink()
         self.write(self.host / ".claude/config.json", {"primaryApiKey": "legacy-secret"})
         self.env["ANTHROPIC_API_KEY"] = ""
-        self.launch(success=False)
+        self.assertEqual(self.launch()["env"]["SANDBOX_ANTHROPIC_API_KEY"], "")
         data = self.launch("--api-keys")
         self.assertEqual(data["env"]["SANDBOX_ANTHROPIC_API_KEY"], "legacy-secret")
 
@@ -505,7 +497,7 @@ if "run" in sys.argv:
 echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"}'
 ''')
         data = self.launch()
-        self.assertEqual(json.loads(data["files"]["CLAUDE_CREDENTIALS_FILE"]), {
+        self.assertEqual(json.loads(data["files"]["claude/credentials.json"]), {
             "claudeAiOauth": {"accessToken": "keychain-oauth"}
         })
         self.assertFalse(list(self.base.glob("agent-sandbox-auth.*")))
@@ -519,7 +511,7 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
             self.env["AGENT_SANDBOX_MODE"] = mode
             for profile in ("dev", "gpu"):
                 with self.subTest(mode=mode, profile=profile):
-                    data = self.launch("-p", profile, *(("--codex",) if profile == "dev" else ()))
+                    data = self.launch("-p", profile)
                     args = data["args"][:data["args"].index("run")]
                     # The per-run override lives in the wrapper's temp dir, gone by now.
                     args[-1] = str(self.base / "run.yml")
@@ -536,9 +528,8 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
                     self.assertEqual(service["environment"]["ANTHROPIC_API_KEY"], "")
                     self.assertEqual(service["environment"]["CODEX_HOME"], "/home/dev/.codex")
                     mounts = {m["target"]: m for m in service["volumes"]}
-                    self.assertTrue(mounts["/tmp/host-codex-auth.json"]["read_only"])
-                    self.assertTrue(mounts["/tmp/host-codex-setup"]["read_only"])
-                    self.assertEqual(mounts["/tmp/host-codex-setup"]["source"], data["env"]["CODEX_SETUP_DIR"])
+                    self.assertTrue(mounts["/tmp/host-auth"]["read_only"])
+                    self.assertEqual(mounts["/tmp/host-auth"]["source"], data["stage"])
                     self.assertEqual(mounts["/home/dev/.codex"]["type"], "volume")
                     self.assertEqual(mounts["/home/dev/.cache/uv"]["source"], "uv-cache")
                     self.assertEqual(rendered["volumes"]["uv-cache"], {"name": "agent-sandbox_uv-cache"})
@@ -550,13 +541,14 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
                                      [] if host else ["127.0.0.1"])
 
     def run_entrypoint(self, host_login, persisted=None, api_keys="false", setup=False, config=None,
-                       agent="codex", opencode_config=None):
+                       agents="codex", opencode_config=None):
         sandbox = self.base / "container"
         sandbox.mkdir(exist_ok=True)
         for directory in ("home/dev/.codex", "home/dev/.config/opencode", "run/user", "tmp", "etc"):
             (sandbox / directory).mkdir(parents=True, exist_ok=True)
+        staged = sandbox / "tmp/host-auth"
         if host_login is not None:
-            self.write(sandbox / "tmp/host-codex-auth.json", host_login)
+            self.write(staged / "codex/auth.json", host_login)
         if persisted is not None:
             self.write(sandbox / "home/dev/.codex/auth.json", persisted)
         (sandbox / "home/dev/.codex/local.config.toml").write_text(CONFIG)
@@ -566,7 +558,7 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
         if opencode_config is not None:
             (sandbox / "home/dev/.config/opencode/opencode.json").write_text(opencode_config)
         if setup:
-            destination = sandbox / "tmp/host-codex-setup"
+            destination = staged / "codex/setup"
             auth.stage_codex_setup(self.setup, destination / "codex", api_keys == "true")
             shutil.copytree(self.host / ".agents", destination / "agents")
         for command in ("chown", "setfacl"):
@@ -576,8 +568,8 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
         for prefix in ("/home/dev", "/opt/", "/workspace/", "/tmp/host-", "/run/user", "/etc/asound.conf"):
             script = script.replace(prefix, str(sandbox) + prefix)
         script = script.replace("/usr/local/lib/agent-sandbox/prepare-auth.py", str(ROOT / "prepare-auth.py"))
-        result = subprocess.run(["bash", "-c", script, "entrypoint", "codex", "--dangerously-bypass-approvals-and-sandbox"],
-                                env={**self.env, "SANDBOX_AGENT": agent, "SANDBOX_API_KEYS": api_keys,
+        result = subprocess.run(["bash", "-c", script, "entrypoint", "the-session"],
+                                env={**self.env, "SANDBOX_AGENTS": agents, "SANDBOX_API_KEYS": api_keys,
                                      "AGENT_SANDBOX_NO_MPS": "1",
                                      "GOSU_LOG": str(self.base / "gosu.log")},
                                 capture_output=True, text=True)
@@ -590,12 +582,31 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         calls = (self.base / "gosu.log").read_text()
         self.assertNotIn("mcp", calls)
-        self.assertIn("dev codex --dangerously-bypass-approvals-and-sandbox", calls)
+        self.assertIn("dev the-session", calls)
         self.assertEqual(tomllib.loads((path.parent / "config.toml").read_text())["profile"], "work")
         self.assertEqual((path.parent / "AGENTS.md").read_text(), "Personal instructions\n")
         self.assertTrue(os.access(path.parent / "skills/linked/helper.sh", os.X_OK))
         self.assertEqual((path.parent.parent / ".agents/skills/example/SKILL.md").read_text(), "Shared skill\n")
         self.assertEqual((path.parent / "history.jsonl").read_text(), "sandbox history\n")
+
+    def test_entrypoint_sets_up_every_installed_agent(self):
+        home = self.base / "container/home/dev"
+        staged = self.base / "container/tmp/host-auth"
+        self.write(staged / "claude/credentials.json", {"claudeAiOauth": {"accessToken": "host"}})
+        self.write(staged / "claude/claude.json", {"theme": "dark"})
+        # An empty staged login means the host has none: the sandbox's own login stays.
+        (staged / "opencode").mkdir(parents=True)
+        (staged / "opencode/auth.json").write_text("")
+        self.write(home / ".local/share/opencode/auth.json", {"sandbox": "login"})
+        self.run_entrypoint(auth.filter_auth("codex", LOGIN), agents="claude opencode codex")
+        self.assertIn("host", (home / ".claude/.credentials.json").read_text())
+        config = json.loads((home / ".claude.json").read_text())
+        self.assertEqual(config["theme"], "dark")
+        self.assertTrue(config["projects"][str(self.base / "container") + "/workspace/project"]
+                        ["hasTrustDialogAccepted"])
+        self.assertEqual(json.loads((home / ".local/share/opencode/auth.json").read_text()),
+                         {"sandbox": "login"})
+        self.assertIn("oauth-access", (home / ".codex/auth.json").read_text())
 
     def test_entrypoint_removes_stale_codex_playwright_mcp(self):
         self.run_entrypoint(None, config='[mcp_servers.playwright]\ncommand = "playwright-mcp"\n')
@@ -607,7 +618,7 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
 
     def test_entrypoint_removes_stale_opencode_playwright_mcp(self):
         # Shaped like `opencode mcp add` output, trailing comma included.
-        self.run_entrypoint(None, agent="opencode", opencode_config="""{
+        self.run_entrypoint(None, agents="opencode", opencode_config="""{
   "model": "keep-me",
   "mcp": {
     "playwright": {"type": "local", "command": ["playwright-mcp", "--headless"]},
