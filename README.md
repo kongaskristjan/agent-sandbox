@@ -5,12 +5,13 @@ A Docker-based sandbox that boots into a tmux session where Claude Code, opencod
 ## What it does
 
 - Starts a Docker container in a tmux session with a shell in your project; run `claude`, `opencode` or `codex` there, side by side if you like
+- Keeps the sandbox running when you detach or close the terminal; running `agent-sandbox` again attaches to it
 - Builds one image per profile; a configuration dialog creates the first profile on first run
 - Bind-mounts your project directory so you can edit files from both host (VS Code) and container (Claude Code)
 - Forwards the subscription login of every agent in the profile (including the Codex ChatGPT login); API keys require `--api-keys`
 - Shares your personal skills (`~/.claude/skills`), so they work inside and outside the sandbox
 - Enables voice mode (`/voice`) via PulseAudio/PipeWire passthrough
-- Auto-rebuilds the container image on each run
+- Auto-rebuilds the container image each time a sandbox starts
 - Auto-detects rootless vs rootful Docker and applies appropriate security settings
 
 ## Prerequisites
@@ -50,7 +51,8 @@ profile that mounts them. Volumes from the project's former name
 ## Usage
 
 ```bash
-# Start the default profile's sandbox for the current directory
+# Start the default profile's sandbox for the current directory,
+# or attach to it if it is already running
 ~/agent-sandbox/agent-sandbox
 
 # Run in a specific project
@@ -65,6 +67,11 @@ profile that mounts them. Volumes from the project's former name
 # Enable host networking (rootful Docker only — always on for rootless)
 ~/agent-sandbox/agent-sandbox --host-network ~/projects/my-project
 
+# List running sandboxes; stop one, or all of them
+~/agent-sandbox/agent-sandbox list
+~/agent-sandbox/agent-sandbox stop ~/projects/my-project
+~/agent-sandbox/agent-sandbox stop --all
+
 # Add, edit or delete profiles, or list them
 ~/agent-sandbox/agent-sandbox config
 ~/agent-sandbox/agent-sandbox config --list
@@ -76,10 +83,28 @@ Your project files are mounted at `/workspace/project`.
 
 ### The tmux session
 
-tmux is the only way into a sandbox. Every run opens one tmux window with a
-bash prompt in `/workspace/project` and a hint listing the profile's agents;
-nothing is launched for you. Type `claude`, `opencode` or `codex`, open more
-windows with `Ctrl-b c`, and exit the last window to stop the sandbox.
+tmux is the only way into a sandbox. A new sandbox opens one tmux window with
+a bash prompt in `/workspace/project` and a hint listing the profile's agents;
+nothing is launched for you. Type `claude`, `opencode` or `codex` and open more
+windows with `Ctrl-b c`.
+
+A sandbox is identified by its project directory and profile, and at most one
+runs per pair:
+
+- `Ctrl-b d` detaches. So does closing the terminal. The container and
+  everything in it keep running, and the wrapper prints how to reattach.
+- Running `agent-sandbox` again for the same directory and profile attaches to
+  the running session, without rebuilding or restaging anything. Several
+  terminals can be attached at once.
+- The sandbox stops, and its container is removed, when the tmux session ends:
+  exit the last window, or run `agent-sandbox stop`. Restarting Docker ends it
+  too. Only the project directory and the named volumes outlive a sandbox.
+- `agent-sandbox list` shows the running sandboxes with their project
+  directory, profile, uptime and published ports.
+
+`--update`, `--host-network` and `--api-keys` only take effect when a sandbox
+starts, as do changes to its profile. With one of those flags the wrapper
+refuses to attach to a running sandbox and tells you how to stop it first.
 
 `base/tmux.conf` is installed as `/etc/tmux.conf`: mouse support, a 50,000
 line scrollback, true color and the default `Ctrl-b` prefix.
@@ -95,9 +120,9 @@ is edited:
 | opencode | `/etc/opencode/opencode.json` (allows what opencode asks about by default) | `opencode --auto` |
 | Codex | `/etc/codex/managed_config.toml` (no approvals, no Codex sandbox, file login storage, trusted project) | `codex --dangerously-bypass-approvals-and-sandbox` |
 
-These files override your own agent config. One difference from
-`opencode --auto`: an explicit `"ask"` rule in your opencode config still
-prompts.
+These files override your own agent config. Two differences from the flags: an
+explicit `"ask"` rule in your opencode config still prompts, and `codex exec`
+outside a git repository needs `--skip-git-repo-check`.
 
 ### Profiles
 
@@ -132,14 +157,14 @@ network = "host"    # replaces the profile's network
 opencode_port = 8080  # replaces the profile's opencode_port
 ```
 
-Ports are published with `docker compose run --service-ports` and bind to
+Ports are published when the sandbox starts and bind to
 `127.0.0.1` only: `3000` becomes `127.0.0.1:3000:3000` and `"8080:3000"` becomes
 `127.0.0.1:8080:3000`. To reach a port from the LAN, name the host IP, e.g.
 `"0.0.0.0:3000:3000"`; specs with an IP are used as is. Under host networking (rootless Docker, `network = "host"`,
 `--host-network` or `opencode_port`) the container already shares the host's ports,
 so configured ports are skipped with a warning.
 
-Each run regenerates the profile's build context in
+Each start regenerates the profile's build context in
 `~/.cache/agent-sandbox/profiles/<name>/` (or under `$XDG_CACHE_HOME`): a
 Dockerfile, a Compose override and copies of the install scripts. The
 Dockerfile runs, in order: the base image, one apt layer with every feature's
@@ -189,8 +214,8 @@ The wrapper stages the auth/config of every agent in the profile (and of no
 other agent) in private temporary storage (auth and config files use `0600`)
 and mounts that directory read-only at `/tmp/host-auth`. It filters API-key
 auth entries and API-key fields in JSON and Codex TOML config before Docker
-can access them, then removes the temporary files on exit. Host auth/config
-files are not modified.
+can access them, and removes the temporary files as soon as the container has
+copied them at startup. Host auth/config files are not modified.
 Use the wrapper rather than invoking Compose directly so this staging happens.
 
 A missing host login is never fatal: the wrapper prints a warning, a login
@@ -360,18 +385,28 @@ Files are bind-mounted, so you can:
 
 ```
 Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--api-keys] [project-dir]
+       agent-sandbox list
+       agent-sandbox stop [-p <profile>] [project-dir] | stop --all
        agent-sandbox config [--list]
 
-Starts the sandbox in a tmux session with a shell in the project; run
-claude, opencode or codex there. They start with approvals off.
+Starts the sandbox for a project directory and profile, or attaches to it
+when it is already running. You land in a tmux session with a shell in the
+project; run claude, opencode or codex there. They start with approvals off.
+Ctrl-b d detaches and leaves the sandbox running; it stops when the last
+tmux window exits.
 
 Commands:
+  list            List running sandboxes
+  stop            Stop the sandbox of a project directory and profile
+  stop --all      Stop every running sandbox
   config          Add, edit or delete profiles and pick the default
   config --list   List profiles
 
 Options:
   -p, --profile <name>  Use this profile (default: 'profile' in the
                   project's .agent-sandbox.toml, else the config default)
+
+Options that only apply when the sandbox starts (refused while it runs):
   --host-network  Use host networking (always enabled for rootless Docker,
                   opt-in for rootful Docker)
   --update        Refresh the agent binaries in the image (other layers
@@ -393,8 +428,8 @@ Environment variables:
 (or under `$XDG_CACHE_HOME`) and passes it to the build as `AGENT_CACHE_BUST`,
 which rebuilds the agent layers and the entrypoint copy; the base, apt and
 feature layers stay cached. Because the stamp persists and is passed on every
-run, later runs keep using the refreshed layers instead of matching the stale
-ones.
+start, later starts keep using the refreshed layers instead of matching the
+stale ones.
 
 ## Security model
 
@@ -443,11 +478,11 @@ NodeSource `nodejs` package; the `python` feature adds pip, venv and uv.
 ## File structure
 
 ```
-├── agent-sandbox               # Wrapper: flags, credential staging, Docker mode detection
+├── agent-sandbox               # Wrapper: start/attach/list/stop, credential staging, Docker mode detection
 ├── sandbox-config.py           # Profiles: config dialog, selection, Dockerfile/Compose generation
 ├── prepare-auth.py             # Host-side login staging and API-key filtering
 ├── entrypoint.sh               # Permission setup, per-agent auth forwarding, ALSA→PulseAudio routing, CUDA MPS
-├── session.sh                  # The tmux session a sandbox boots into
+├── session.sh                  # Container main process: the tmux session a sandbox lives in
 ├── base/                       # Install steps every image runs (apt, Node.js) and tmux.conf
 ├── agents/                     # One script per agent: install plus auto-approve config
 ├── features/                   # Built-in features (install.sh + feature.toml)
@@ -480,7 +515,7 @@ Remove the PulseAudio-related volumes and environment variables from `docker-com
 ## Development checks
 
 ```bash
-bash -n agent-sandbox entrypoint.sh base/*.sh agents/*.sh features/*/install.sh
+bash -n agent-sandbox entrypoint.sh session.sh base/*.sh agents/*.sh features/*/install.sh
 python3 -B -m unittest discover -s tests -v
 ```
 

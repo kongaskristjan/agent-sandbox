@@ -2,6 +2,7 @@
 """Profiles: config file, interactive dialog, and per-profile image generation."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -436,6 +437,21 @@ def select_profile(config, project, flag):
     return name
 
 
+def sandbox_name(project_dir, profile):
+    """Container name: at most one sandbox runs per project directory and profile."""
+    slug = re.sub(r"[^a-z0-9]+", "-", Path(project_dir).name.lower())[:24].strip("-") or "project"
+    digest = hashlib.sha256(str(project_dir).encode()).hexdigest()[:8]
+    return f"agent-sandbox-{profile}-{slug}-{digest}"
+
+
+def identify(args):
+    config = load_config()
+    if config is None:
+        raise ConfigError(f"no profiles configured in {tilde(config_path())}")
+    name = select_profile(config, load_project(args.project_dir), args.profile)
+    print(name, sandbox_name(args.project_dir, name))
+
+
 def render_run_override(network, ports, mode):
     service = {}
     if mode == "rootless" or network == "host":
@@ -477,7 +493,8 @@ def prepare(args):
         status.append("host networking")
     if opencode_port:
         status.append(f"opencode on host port {opencode_port}")
-    values = {"SANDBOX_AGENTS": " ".join(profile["agents"]), "PROFILE_COMPOSE": str(profile_compose),
+    values = {"SANDBOX_PROFILE": name, "SANDBOX_NAME": sandbox_name(args.project_dir, name),
+              "SANDBOX_AGENTS": " ".join(profile["agents"]), "PROFILE_COMPOSE": str(profile_compose),
               "PROFILE_STATUS": ", ".join(status), "OPENCODE_API_PORT": str(opencode_port or "")}
     with open(args.env_out, "w") as stream:
         for key, value in values.items():
@@ -669,10 +686,15 @@ def main():
     prep.add_argument("--host-network", action="store_true")
     prep.add_argument("--run-compose", required=True)
     prep.add_argument("--env-out", required=True)
+    ident = commands.add_parser("identify", help="(internal) print a sandbox's profile and container name")
+    ident.add_argument("--project-dir", required=True)
+    ident.add_argument("--profile", default="")
     args = parser.parse_args()
     try:
         if args.command == "prepare":
             prepare(args)
+        elif args.command == "identify":
+            identify(args)
         elif args.list:
             config = load_config()
             print(describe(config) if config else

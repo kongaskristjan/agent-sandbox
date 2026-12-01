@@ -9,18 +9,28 @@ CONFIG_PY="$SCRIPT_DIR/sandbox-config.py"
 
 usage() {
     echo "Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--api-keys] [project-dir]"
+    echo "       agent-sandbox list"
+    echo "       agent-sandbox stop [-p <profile>] [project-dir] | stop --all"
     echo "       agent-sandbox config [--list]"
     echo ""
-    echo "Starts the sandbox in a tmux session with a shell in the project; run"
-    echo "claude, opencode or codex there. They start with approvals off."
+    echo "Starts the sandbox for a project directory and profile, or attaches to it"
+    echo "when it is already running. You land in a tmux session with a shell in the"
+    echo "project; run claude, opencode or codex there. They start with approvals off."
+    echo "Ctrl-b d detaches and leaves the sandbox running; it stops when the last"
+    echo "tmux window exits."
     echo ""
     echo "Commands:"
+    echo "  list            List running sandboxes"
+    echo "  stop            Stop the sandbox of a project directory and profile"
+    echo "  stop --all      Stop every running sandbox"
     echo "  config          Add, edit or delete profiles and pick the default"
     echo "  config --list   List profiles"
     echo ""
     echo "Options:"
     echo "  -p, --profile <name>  Use this profile (default: 'profile' in the"
     echo "                  project's .agent-sandbox.toml, else the config default)"
+    echo ""
+    echo "Options that only apply when the sandbox starts (refused while it runs):"
     echo "  --host-network  Use host networking (always enabled for rootless Docker,"
     echo "                  opt-in for rootful Docker)"
     echo "  --update        Refresh the agent binaries in the image (other layers"
@@ -37,15 +47,117 @@ usage() {
     exit 0
 }
 
-if [ "${1:-}" = config ]; then
-    shift
-    exec python3 "$CONFIG_PY" config "$@"
-fi
+# Physical path: it is the sandbox's identity, and Compose would read a bare
+# relative name as a named volume.
+resolve_dir() {
+    (cd "${1:-.}" 2>/dev/null && pwd -P) || { echo "Error: no such project directory: ${1:-.}" >&2; exit 1; }
+}
+
+# A sandbox is one container per project directory and profile, named by
+# sandbox-config.py and labelled with both. Prints its state: "running",
+# another Docker state for a leftover, or nothing when there is none.
+sandbox_state() {
+    docker container inspect -f '{{.State.Status}}' "$1" 2>/dev/null || true
+}
+
+session_alive() {
+    docker exec -u dev "$1" tmux has-session -t main 2>/dev/null
+}
+
+# Waits until the entrypoint has finished and the tmux session is up; fails if
+# the container goes away first.
+wait_session() {
+    until session_alive "$1"; do
+        [ "$(sandbox_state "$1")" = running ] || return 1
+        sleep 0.2
+    done
+}
+
+# Docker removes the container once it stops; wait until its name is free.
+wait_removed() {
+    local i=0
+    while [ -n "$(sandbox_state "$1")" ] && [ "$i" -lt 50 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+}
+
+list_sandboxes() {
+    local rows
+    rows="$(docker ps --filter label=agent-sandbox.profile --format \
+        '{{.Label "agent-sandbox.project"}}  (profile {{.Label "agent-sandbox.profile"}}, {{lower .Status}}{{if .Ports}}, ports {{.Ports}}{{end}})' | sort)"
+    echo "${rows:-No sandboxes are running.}"
+}
+
+stop_sandboxes() {
+    local all=false profile="" dir="" name project
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --all) all=true ;;
+            -p|--profile)
+                if [ "$#" -lt 2 ]; then
+                    echo "Error: $1 requires a profile name." >&2
+                    exit 1
+                fi
+                profile="$2"
+                shift
+                ;;
+            --help|-h) usage ;;
+            -*)
+                echo "Error: unknown option $1 for stop (see --help)." >&2
+                exit 1
+                ;;
+            *) dir="$1" ;;
+        esac
+        shift
+    done
+    if [ "$all" = true ]; then
+        local found=false
+        while IFS=$'\t' read -r name project profile; do
+            [ -n "$name" ] || continue
+            found=true
+            docker stop "$name" >/dev/null </dev/null
+            wait_removed "$name"
+            echo "Stopped the sandbox for $project (profile $profile)."
+        done < <(docker ps --filter label=agent-sandbox.profile --format \
+            '{{.Names}}\t{{.Label "agent-sandbox.project"}}\t{{.Label "agent-sandbox.profile"}}')
+        [ "$found" = true ] || echo "No sandboxes are running."
+        return
+    fi
+    dir="$(resolve_dir "$dir")"
+    local identity
+    identity="$(python3 "$CONFIG_PY" identify --project-dir "$dir" --profile "$profile")"
+    read -r profile name <<<"$identity"
+    if [ "$(sandbox_state "$name")" != running ]; then
+        echo "No sandbox is running for $dir (profile $profile)."
+        return
+    fi
+    docker stop "$name" >/dev/null
+    wait_removed "$name"
+    echo "Stopped the sandbox for $dir (profile $profile)."
+}
+
+case "${1:-}" in
+    config)
+        shift
+        exec python3 "$CONFIG_PY" config "$@"
+        ;;
+    list)
+        list_sandboxes
+        exit
+        ;;
+    stop)
+        shift
+        stop_sandboxes "$@"
+        exit
+        ;;
+esac
 
 PROFILE=""
 HOST_NETWORK=false
 UPDATE=false
 API_KEYS=false
+START_FLAGS=""
 PROJECT_DIR=""
 
 while [ "$#" -gt 0 ]; do
@@ -66,13 +178,13 @@ while [ "$#" -gt 0 ]; do
             echo "Error: $1 was removed. The sandbox always starts in tmux; run the agent there (claude, opencode, codex, or 'claude agents')." >&2
             exit 1
             ;;
-        --host-network) HOST_NETWORK=true ;;
-        --update) UPDATE=true ;;
-        --api-keys) API_KEYS=true ;;
         --port)
             echo "Error: --port was replaced by the 'opencode_port' key of a profile or of the project's .agent-sandbox.toml." >&2
             exit 1
             ;;
+        --host-network) HOST_NETWORK=true; START_FLAGS+=" $1" ;;
+        --update) UPDATE=true; START_FLAGS+=" $1" ;;
+        --api-keys) API_KEYS=true; START_FLAGS+=" $1" ;;
         --help|-h) usage ;;
         -*)
             echo "Error: unknown option $1 (see --help)." >&2
@@ -83,8 +195,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-# Absolute, so Compose doesn't read a bare relative name as a named volume.
-PROJECT_DIR="$(cd "${PROJECT_DIR:-.}" && pwd)" || { echo "Error: no such project directory." >&2; exit 1; }
+PROJECT_DIR="$(resolve_dir "$PROJECT_DIR")"
 export PROJECT_DIR
 
 export OPENCODE_API_HOST="${OPENCODE_API_HOST:-127.0.0.1}"
@@ -115,35 +226,45 @@ detect_docker_mode() {
 
 MODE="$(detect_docker_mode)"
 
+# Private scratch space: staged logins and per-run files. Removed before
+# attaching, and on any exit.
 AUTH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-sandbox-auth.XXXXXX")"
-trap 'rm -rf "$AUTH_DIR"' EXIT
+STARTED=""
+CLIENT=""
+cleanup() {
+    rm -rf "$AUTH_DIR"
+    # A container that never finished starting is of no use to anyone.
+    if [ -n "$STARTED" ]; then
+        docker rm -f "$STARTED" >/dev/null 2>&1 || true
+    fi
+    # Closing the terminal ends docker exec but not the tmux client it
+    # started in the container, so end that by the PID it recorded.
+    if [ -n "$CLIENT" ]; then
+        docker exec -u dev "$SANDBOX_NAME" sh -c \
+            'pid="$(cat "$1")"; rm -f "$1"; grep -qs tmux "/proc/$pid/comm" && kill "$pid"' \
+            sh "$CLIENT" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
 
 PREPARE_ARGS=(prepare --project-dir "$PROJECT_DIR" --profile "$PROFILE"
               --mode "$MODE" --run-compose "$AUTH_DIR/run.yml" --env-out "$AUTH_DIR/profile.env")
 [ "$HOST_NETWORK" = true ] && PREPARE_ARGS+=(--host-network)
 
 # Resolves the profile (running the setup dialog on first use), generates its
-# Dockerfile and compose override, and sets SANDBOX_AGENTS, PROFILE_COMPOSE,
-# PROFILE_STATUS and OPENCODE_API_PORT (the 'opencode_port' setting; the
-# entrypoint points opencode at http://127.0.0.1:<port>/v1 over host
-# networking, where 127.0.0.1 is the host).
+# Dockerfile and compose override, and sets SANDBOX_PROFILE, SANDBOX_NAME,
+# SANDBOX_AGENTS, PROFILE_COMPOSE, PROFILE_STATUS and OPENCODE_API_PORT (the
+# 'opencode_port' setting; the entrypoint points opencode at
+# http://127.0.0.1:<port>/v1 over host networking, where 127.0.0.1 is the host).
 python3 "$CONFIG_PY" "${PREPARE_ARGS[@]}"
 # shellcheck source=/dev/null
 source "$AUTH_DIR/profile.env"
 export OPENCODE_API_PORT
 
-# Stage the login and config of every agent in the profile, one directory per
-# agent, in a private directory that is mounted read-only. Filtering must
-# happen on the host: filtering after mounting would still expose the original
-# API keys to processes inside the sandbox.
-export SANDBOX_AUTH_DIR="$AUTH_DIR/stage"
-export SANDBOX_API_KEYS="$API_KEYS"
-export SANDBOX_ANTHROPIC_API_KEY=""
-export SANDBOX_OPENAI_API_KEY=""
-if [ "$API_KEYS" = true ]; then
-    export SANDBOX_ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
-    export SANDBOX_OPENAI_API_KEY="${OPENAI_API_KEY:-}"
-fi
+# How to name this sandbox on the command line again, as briefly as it was.
+TARGET=""
+[ -z "$PROFILE" ] || TARGET+=" -p $PROFILE"
+[ "$PROJECT_DIR" = "$(pwd -P)" ] || TARGET+=" $(printf '%q' "$PROJECT_DIR")"
 
 # stage_auth <kind> <host file> <staged file>: writes the staged file with
 # mode 0600, empty when the host has nothing to forward.
@@ -200,42 +321,113 @@ stage_opencode() {
     fi
 }
 
-mkdir -m 700 "$SANDBOX_AUTH_DIR"
-for agent in $SANDBOX_AGENTS; do
-    mkdir -m 700 "$SANDBOX_AUTH_DIR/$agent"
-    "stage_$agent" "$SANDBOX_AUTH_DIR/$agent"
-done
-
-# Optional non-auth bind mounts still need host placeholders.
-for f in "$HOME/.gitconfig" "$HOME/.config/pulse/cookie"; do
-    if [ ! -f "$f" ]; then
-        mkdir -p "$(dirname "$f")"
-        touch "$f"
+start_sandbox() {
+    # Stage the login and config of every agent in the profile, one directory
+    # per agent, in a private directory that is mounted read-only. Filtering
+    # must happen on the host: filtering after mounting would still expose the
+    # original API keys to processes inside the sandbox.
+    export SANDBOX_AUTH_DIR="$AUTH_DIR/stage"
+    export SANDBOX_API_KEYS="$API_KEYS"
+    export SANDBOX_ANTHROPIC_API_KEY=""
+    export SANDBOX_OPENAI_API_KEY=""
+    if [ "$API_KEYS" = true ]; then
+        export SANDBOX_ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
+        export SANDBOX_OPENAI_API_KEY="${OPENAI_API_KEY:-}"
     fi
-done
+    mkdir -m 700 "$SANDBOX_AUTH_DIR"
+    local agent f
+    for agent in $SANDBOX_AGENTS; do
+        mkdir -m 700 "$SANDBOX_AUTH_DIR/$agent"
+        "stage_$agent" "$SANDBOX_AUTH_DIR/$agent"
+    done
 
-# Same for the host skills directory, which is bind-mounted into the container's
-# config volume. Create it ourselves rather than letting Docker do it — under
-# rootful Docker the daemon would create it owned by root.
-mkdir -p "$HOME/.claude/skills"
+    # Optional non-auth bind mounts still need host placeholders.
+    for f in "$HOME/.gitconfig" "$HOME/.config/pulse/cookie"; do
+        if [ ! -f "$f" ]; then
+            mkdir -p "$(dirname "$f")"
+            touch "$f"
+        fi
+    done
 
-COMPOSE_FILES=(-f "$BASE_COMPOSE" -f "$SCRIPT_DIR/docker-compose.${MODE}.yml"
-               -f "$PROFILE_COMPOSE" -f "$AUTH_DIR/run.yml")
-echo "Docker mode: $PROFILE_STATUS"
+    # Same for the host skills directory, which is bind-mounted into the
+    # container's config volume. Create it ourselves rather than letting Docker
+    # do it — under rootful Docker the daemon would create it owned by root.
+    mkdir -p "$HOME/.claude/skills"
 
-# --update bumps a stamp fed to AGENT_CACHE_BUST, which rebuilds the agent
-# layers. It is passed on every build: with a one-off value the next plain
-# build would match the stale layers again.
-STAMP_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/agent-sandbox/update-stamp"
-if [ "$UPDATE" = true ]; then
-    mkdir -p "$(dirname "$STAMP_FILE")"
-    date +%s > "$STAMP_FILE"
+    local compose=(docker compose -f "$BASE_COMPOSE" -f "$SCRIPT_DIR/docker-compose.${MODE}.yml"
+                   -f "$PROFILE_COMPOSE" -f "$AUTH_DIR/run.yml")
+    echo "Docker mode: $PROFILE_STATUS"
+
+    # --update bumps a stamp fed to AGENT_CACHE_BUST, which rebuilds the agent
+    # layers. It is passed on every build: with a one-off value the next plain
+    # build would match the stale layers again.
+    local stamp_file="${XDG_CACHE_HOME:-$HOME/.cache}/agent-sandbox/update-stamp"
+    if [ "$UPDATE" = true ]; then
+        mkdir -p "$(dirname "$stamp_file")"
+        date +%s > "$stamp_file"
+    fi
+    local progress=auto
+    [ "$UPDATE" = true ] || progress=quiet
+    "${compose[@]}" --progress "$progress" build \
+        --build-arg "AGENT_CACHE_BUST=$(cat "$stamp_file" 2>/dev/null || echo 0)"
+
+    # Detached and self-removing: the container lives until its tmux session
+    # ends, whatever happens to this terminal. --service-ports publishes the
+    # profile's ports, which `run` skips by default.
+    "${compose[@]}" --progress quiet run -d --rm --service-ports --name "$SANDBOX_NAME" \
+        --label "agent-sandbox.project=$PROJECT_DIR" \
+        --label "agent-sandbox.profile=$SANDBOX_PROFILE" agent-dev >/dev/null
+    STARTED="$SANDBOX_NAME"
+
+    # Show what the entrypoint prints until the tmux session is up.
+    docker logs -f "$SANDBOX_NAME" >&2 &
+    local logs=$!
+    if ! wait_session "$SANDBOX_NAME"; then
+        wait "$logs" 2>/dev/null || true
+        echo "Error: the sandbox stopped while starting up." >&2
+        exit 1
+    fi
+    kill "$logs" 2>/dev/null || true
+    wait "$logs" 2>/dev/null || true
+    STARTED=""
+}
+
+attach_sandbox() {
+    if [ ! -t 0 ] || [ ! -t 1 ]; then
+        echo "The sandbox is running. Attach from a terminal: $0$TARGET"
+        return
+    fi
+    CLIENT="/tmp/agent-sandbox-client.$$"
+    # A fixed TERM: the host's may be unknown inside the container.
+    DOCKER_CLI_HINTS=false docker exec -it -u dev -e TERM=xterm-256color "$SANDBOX_NAME" \
+        sh -c 'echo $$ > "$1"; exec tmux attach-session -t main' sh "$CLIENT" || true
+    if session_alive "$SANDBOX_NAME"; then
+        echo "The sandbox is still running. Reattach: $0$TARGET   Stop: $0 stop$TARGET"
+    else
+        wait_removed "$SANDBOX_NAME"
+        echo "The sandbox has stopped."
+    fi
+}
+
+STATE="$(sandbox_state "$SANDBOX_NAME")"
+if [ "$STATE" = running ]; then
+    if [ -n "$START_FLAGS" ]; then
+        echo "Error: a sandbox for $PROJECT_DIR (profile $SANDBOX_PROFILE) is already running, so$START_FLAGS cannot take effect." >&2
+        echo "Run again without$START_FLAGS to attach to it, or stop it first: $0 stop$TARGET" >&2
+        exit 1
+    fi
+    # Another terminal may still be starting it.
+    if ! wait_session "$SANDBOX_NAME"; then
+        echo "Error: the sandbox stopped just now; run again to start a new one." >&2
+        exit 1
+    fi
+else
+    if [ -n "$STATE" ]; then
+        docker rm -f "$SANDBOX_NAME" >/dev/null 2>&1 || true
+        wait_removed "$SANDBOX_NAME"
+    fi
+    start_sandbox
 fi
-BUILD_ARGS=(--build-arg "AGENT_CACHE_BUST=$(cat "$STAMP_FILE" 2>/dev/null || echo 0)")
-if [ "$UPDATE" = false ]; then
-    BUILD_ARGS+=(--quiet)
-fi
-
-docker compose "${COMPOSE_FILES[@]}" build "${BUILD_ARGS[@]}"
-# --service-ports publishes the profile's ports, which `run` skips by default.
-docker compose "${COMPOSE_FILES[@]}" run --rm --service-ports agent-dev
+# The entrypoint has copied the staged logins; nothing needs them any more.
+rm -rf "$AUTH_DIR"
+attach_sandbox

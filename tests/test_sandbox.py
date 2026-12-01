@@ -320,6 +320,11 @@ class SandboxTests(unittest.TestCase):
         })
         self.executable("docker", '''#!/usr/bin/env python3
 import json, os, pathlib, sys
+stopped = pathlib.Path(os.environ["CAPTURE"]).with_suffix(".stop")
+if "inspect" in sys.argv:
+    print("" if stopped.exists() else os.environ.get("SANDBOX_STATE", ""))
+if sys.argv[1] == "stop":
+    stopped.write_text(sys.argv[2])
 if "build" in sys.argv:
     pathlib.Path(os.environ["CAPTURE"]).with_suffix(".build.json").write_text(json.dumps(sys.argv[1:]))
 if "run" in sys.argv:
@@ -344,11 +349,14 @@ if "run" in sys.argv:
         path.write_text(contents)
         path.chmod(0o755)
 
+    def wrapper(self, *args):
+        return subprocess.run([str(ROOT / "agent-sandbox"), *args, str(self.host)],
+                              env=self.env, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL)
+
     def launch(self, *args, success=True):
         Path(self.env["CAPTURE"]).unlink(missing_ok=True)
-        result = subprocess.run([str(ROOT / "agent-sandbox"), *args, str(self.host)],
-                                env=self.env, capture_output=True, text=True,
-                                stdin=subprocess.DEVNULL)
+        result = self.wrapper(*args)
         if not success:
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(Path(self.env["CAPTURE"]).exists())
@@ -465,6 +473,31 @@ if "run" in sys.argv:
         self.assertIn("replaced by the 'opencode_port' key",
                       self.launch("--port", "8080", success=False).stderr)
 
+    def test_running_sandbox_is_attached_and_refuses_start_flags(self):
+        self.env["SANDBOX_STATE"] = "running"
+        result = self.wrapper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Attach from a terminal", result.stdout)
+        for flag in ("--update", "--host-network", "--api-keys"):
+            error = self.launch(flag, success=False).stderr
+            self.assertIn(f"already running, so {flag} cannot take effect", error)
+            self.assertIn("agent-sandbox stop ", error)
+        self.assertFalse(Path(self.env["CAPTURE"]).with_suffix(".build.json").exists())
+
+    def test_stop_targets_the_container_a_start_names(self):
+        args = self.launch()["args"]
+        name = args[args.index("--name") + 1]
+        self.assertRegex(name, r"^agent-sandbox-dev-host-with-spaces-[0-9a-f]{8}$")
+        self.assertIn(f"agent-sandbox.project={self.host.resolve()}", args)
+        self.assertIn("agent-sandbox.profile=dev", args)
+        self.assertIn("No sandbox is running", self.wrapper("stop").stdout)
+        self.env["SANDBOX_STATE"] = "running"
+        stopped = Path(self.env["CAPTURE"]).with_suffix(".stop")
+        for profile in ("dev", "oc"):
+            stopped.unlink(missing_ok=True)
+            self.assertIn(f"(profile {profile})", self.wrapper("stop", "-p", profile).stdout)
+            self.assertEqual(stopped.read_text(), name.replace("-dev-", f"-{profile}-"))
+
     def test_profile_precedence_and_project_file(self):
         project = self.host / ".agent-sandbox.toml"
         project.write_text('profile = "oc"\nports = [8080]\n')
@@ -526,7 +559,7 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
             for profile in ("dev", "gpu"):
                 with self.subTest(mode=mode, profile=profile):
                     data = self.launch("-p", profile)
-                    args = data["args"][:data["args"].index("run")]
+                    args = data["args"][:data["args"].index("run") - 2]
                     # The per-run override lives in the wrapper's temp dir, gone by now.
                     args[-1] = str(self.base / "run.yml")
                     Path(args[-1]).write_text(data["compose"][-1])
