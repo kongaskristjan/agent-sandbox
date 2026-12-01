@@ -197,7 +197,9 @@ class ProfileTests(unittest.TestCase):
     def test_invalid_profiles_are_rejected(self):
         for raw, message in (({"agents": []}, "non-empty"),
                              ({"default_agent": "claude"}, "always starts in tmux"),
-                             ({"gpu": True}, "unknown key"), ({"ports": ["x"]}, "invalid port")):
+                             ({"gpu": True}, "unknown key"), ({"ports": ["x"]}, "invalid port"),
+                             ({"opencode_port": 0}, "port number"),
+                             ({"agents": ["claude"], "opencode_port": 8080}, "needs opencode")):
             with self.subTest(raw=raw), self.assertRaisesRegex(profiles.ConfigError, message):
                 profiles.check_profile("p", raw)
 
@@ -233,6 +235,9 @@ class ProfileTests(unittest.TestCase):
             "base": "cuda", "features": ["playwright", "rust"], "agents": ["claude", "codex"],
             "network": "host", "ports": [3000, "5173:5173"]}}}
         self.assertEqual(tomllib.loads(path.read_text()), expected)
+        # Hand-edited settings the dialog does not ask about survive an edit.
+        path.write_text(path.read_text().replace('"codex"]', '"opencode"]') + "opencode_port = 8080\n")
+        expected["profiles"]["dev"].update(agents=["claude", "opencode"], opencode_port=8080)
         # Menu: edit profile 1, keep every pre-filled answer except clearing the ports.
         output = self.config(stdin="2\n1\n\n\n\n\nnone\n5\n")
         self.assertIn('Ports [3000 5173:5173] (Enter keeps current ports; "none" clears):', output)
@@ -445,11 +450,20 @@ if "run" in sys.argv:
                 self.assertIn(message, self.launch(flag, success=False).stderr)
         self.launch("--bogus", success=False)
 
-    def test_port_needs_opencode_and_host_networking(self):
-        data = self.launch("-p", "oc", "--port", "8080")
+    def test_opencode_port_setting_enables_host_networking(self):
+        self.assertEqual(self.launch("-p", "oc")["env"]["OPENCODE_API_PORT"], "")
+        self.config.write_text(PROFILES + "opencode_port = 8080\n")
+        data = self.launch("-p", "oc")
         self.assertEqual(data["env"]["OPENCODE_API_PORT"], "8080")
         self.assertEqual(self.run_override(data), {"network_mode": "host"})
-        self.assertIn("needs opencode", self.launch("-p", "gpu", "--port", "8080", success=False).stderr)
+        self.assertIn("opencode on host port 8080", data["status"])
+        project = self.host / ".agent-sandbox.toml"
+        project.write_text("opencode_port = 9090\n")
+        self.assertEqual(self.launch("-p", "oc")["env"]["OPENCODE_API_PORT"], "9090")
+        self.assertIn("does not install", self.launch("-p", "gpu", success=False).stderr)
+        project.unlink()
+        self.assertIn("replaced by the 'opencode_port' key",
+                      self.launch("--port", "8080", success=False).stderr)
 
     def test_profile_precedence_and_project_file(self):
         project = self.host / ".agent-sandbox.toml"

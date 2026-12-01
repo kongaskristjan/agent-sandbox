@@ -21,8 +21,8 @@ BASES = {
 # entrypoint and its volumes in docker-compose.yml.
 AGENTS = {"claude": "Claude Code", "opencode": "opencode", "codex": "Codex"}
 NETWORKS = ("bridge", "host")
-PROFILE_KEYS = ("base", "features", "agents", "network", "ports")
-PROJECT_KEYS = ("profile", "ports", "network")
+PROFILE_KEYS = ("base", "features", "agents", "network", "ports", "opencode_port")
+PROJECT_KEYS = ("profile", "ports", "network", "opencode_port")
 DEFAULT_FEATURES = ("python", "playwright")
 # Declared in docker-compose.yml; features can't reuse these names.
 BASE_VOLUMES = ("claude-config", "codex-config", "opencode-config", "opencode-data")
@@ -135,6 +135,12 @@ def check_ports(where, ports):
     return ports
 
 
+def check_opencode_port(where, port):
+    if not (isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536):
+        raise ConfigError(f"{where}: 'opencode_port' must be a port number from 1 to 65535")
+    return port
+
+
 def publish_spec(port):
     # Bind to localhost unless the spec names a host IP.
     spec = str(port)
@@ -175,6 +181,10 @@ def check_profile(name, raw):
     if unknown or not profile["agents"]:
         raise ConfigError(f"{where}: agents must be a non-empty subset of {', '.join(AGENTS)}")
     profile["agents"] = [a for a in AGENTS if a in profile["agents"]]
+    if "opencode_port" in raw:
+        profile["opencode_port"] = check_opencode_port(where, raw["opencode_port"])
+        if "opencode" not in profile["agents"]:
+            raise ConfigError(f"{where}: 'opencode_port' needs opencode in 'agents'")
     return profile
 
 
@@ -412,6 +422,8 @@ def load_project(project_dir):
     if raw.get("network", "bridge") not in NETWORKS:
         raise ConfigError(f"{path}: network must be one of {', '.join(NETWORKS)}")
     check_ports(str(path), raw.get("ports", []))
+    if "opencode_port" in raw:
+        check_opencode_port(str(path), raw["opencode_port"])
     return raw
 
 
@@ -450,7 +462,12 @@ def prepare(args):
     name = select_profile(config, project, args.profile)
     profile = config["profiles"][name]
     profile_compose = generate(name, profile, load_features())
-    network = "host" if args.host_network else project.get("network", profile["network"])
+    opencode_port = project.get("opencode_port", profile.get("opencode_port"))
+    if opencode_port and "opencode" not in profile["agents"]:
+        raise ConfigError(f"{Path(args.project_dir) / PROJECT_FILE}: 'opencode_port' needs opencode, "
+                          f"which profile '{name}' does not install")
+    # The host's server is only reachable over host networking.
+    network = "host" if args.host_network or opencode_port else project.get("network", profile["network"])
     ports = profile["ports"] + project.get("ports", [])
     Path(args.run_compose).write_text(yaml_text(render_run_override(network, ports, args.mode)))
     status = [args.mode, f"profile {name}"]
@@ -458,8 +475,10 @@ def prepare(args):
         status.append("cuda")
     if network == "host" and args.mode == "rootful":
         status.append("host networking")
+    if opencode_port:
+        status.append(f"opencode on host port {opencode_port}")
     values = {"SANDBOX_AGENTS": " ".join(profile["agents"]), "PROFILE_COMPOSE": str(profile_compose),
-              "PROFILE_STATUS": ", ".join(status)}
+              "PROFILE_STATUS": ", ".join(status), "OPENCODE_API_PORT": str(opencode_port or "")}
     with open(args.env_out, "w") as stream:
         for key, value in values.items():
             stream.write(f"{key}={shlex.quote(value)}\n")
@@ -565,6 +584,8 @@ def edit_profile(config, features, name=None):
             break
         print("  Select at least one agent.")
     profile["agents"] = agents
+    if "opencode" in agents and "opencode_port" in current:
+        profile["opencode_port"] = current["opencode_port"]
     profile["network"] = choose("Network:", [(n, n) for n in NETWORKS], current["network"])
     profile["ports"] = ask_ports(current["ports"])
     config["profiles"][name] = profile
@@ -584,6 +605,8 @@ def describe(config):
                   f"    features: {', '.join(profile['features']) or '-'}",
                   f"    agents: {', '.join(profile['agents'])}",
                   f"    ports: {' '.join(map(str, profile['ports'])) or '-'}"]
+        if "opencode_port" in profile:
+            lines.append(f"    opencode_port: {profile['opencode_port']}")
     return "\n".join(lines)
 
 

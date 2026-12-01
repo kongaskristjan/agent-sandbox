@@ -11,9 +11,9 @@ services:
       - SANDBOX_API_KEYS=${SANDBOX_API_KEYS:-false}
       - CODEX_HOME=/home/dev/.codex
       - AGENT_SANDBOX_NO_MPS=${AGENT_SANDBOX_NO_MPS:-}
-      # Host OpenAI-compatible server port (--port). Empty unless --port is
-      # passed; the entrypoint points opencode at
-      # http://OPENCODE_API_HOST:OPENCODE_API_PORT/v1 and otherwise leaves
+      # Host OpenAI-compatible server port ('opencode_port'). When set, the
+      # entrypoint points opencode at
+      # http://OPENCODE_API_HOST:OPENCODE_API_PORT/v1; otherwise it leaves
       # opencode's normal provider/auth in place.
       - OPENCODE_API_PORT=${OPENCODE_API_PORT:-}
       - OPENCODE_API_HOST=${OPENCODE_API_HOST:-127.0.0.1}

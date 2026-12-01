@@ -8,7 +8,7 @@ export HOST_UID="$(id -u)"
 CONFIG_PY="$SCRIPT_DIR/sandbox-config.py"
 
 usage() {
-    echo "Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--api-keys] [--port <port>] [project-dir]"
+    echo "Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--api-keys] [project-dir]"
     echo "       agent-sandbox config [--list]"
     echo ""
     echo "Starts the sandbox in a tmux session with a shell in the project; run"
@@ -27,16 +27,13 @@ usage() {
     echo "                  stay cached); future runs reuse the refreshed layer"
     echo "  --api-keys      Also forward stored API keys and ANTHROPIC_API_KEY /"
     echo "                  OPENAI_API_KEY (disabled by default)"
-    echo "  --port <port>   Point opencode at an OpenAI-compatible server running"
-    echo "                  on the host at this port; auto-enables host networking"
-    echo "                  and auto-discovers its models"
     echo ""
     echo "Environment variables:"
     echo "  AGENT_SANDBOX_MODE=rootless|rootful   Override Docker mode auto-detection"
     echo "  ANTHROPIC_API_KEY=sk-ant-...          API key (requires --api-keys)"
     echo "  OPENAI_API_KEY=sk-...                API key (requires --api-keys)"
     echo "  CODEX_HOME                          Host Codex directory (default ~/.codex)"
-    echo "  OPENCODE_API_HOST=127.0.0.1          Host address --port targets (opencode)"
+    echo "  OPENCODE_API_HOST=127.0.0.1          Host address 'opencode_port' targets"
     exit 0
 }
 
@@ -49,7 +46,6 @@ PROFILE=""
 HOST_NETWORK=false
 UPDATE=false
 API_KEYS=false
-PORT=""
 PROJECT_DIR=""
 
 while [ "$#" -gt 0 ]; do
@@ -74,12 +70,8 @@ while [ "$#" -gt 0 ]; do
         --update) UPDATE=true ;;
         --api-keys) API_KEYS=true ;;
         --port)
-            if [ "$#" -lt 2 ]; then
-                echo "Error: --port requires a port number." >&2
-                exit 1
-            fi
-            PORT="$2"
-            shift
+            echo "Error: --port was replaced by the 'opencode_port' key of a profile or of the project's .agent-sandbox.toml." >&2
+            exit 1
             ;;
         --help|-h) usage ;;
         -*)
@@ -91,19 +83,10 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-if [ -n "$PORT" ] && ! { [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; }; then
-    echo "Error: --port must be a number between 1 and 65535 (got: $PORT)." >&2
-    exit 1
-fi
-
 # Absolute, so Compose doesn't read a bare relative name as a named volume.
 PROJECT_DIR="$(cd "${PROJECT_DIR:-.}" && pwd)" || { echo "Error: no such project directory." >&2; exit 1; }
 export PROJECT_DIR
 
-# Port of a host OpenAI-compatible server (--port); empty unless --port is
-# given. The entrypoint uses it to point opencode at
-# http://127.0.0.1:<port>/v1 over host networking, where 127.0.0.1 is the host.
-export OPENCODE_API_PORT="${PORT:-}"
 export OPENCODE_API_HOST="${OPENCODE_API_HOST:-127.0.0.1}"
 
 # Detect rootless vs rootful Docker
@@ -132,13 +115,6 @@ detect_docker_mode() {
 
 MODE="$(detect_docker_mode)"
 
-# --port reaches a service on the host, which the container can only do over
-# host networking (127.0.0.1). Rootless already has host networking; opt
-# rootful runs in too so the flag behaves the same in both modes.
-if [ -n "$PORT" ]; then
-    HOST_NETWORK=true
-fi
-
 AUTH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-sandbox-auth.XXXXXX")"
 trap 'rm -rf "$AUTH_DIR"' EXIT
 
@@ -147,16 +123,14 @@ PREPARE_ARGS=(prepare --project-dir "$PROJECT_DIR" --profile "$PROFILE"
 [ "$HOST_NETWORK" = true ] && PREPARE_ARGS+=(--host-network)
 
 # Resolves the profile (running the setup dialog on first use), generates its
-# Dockerfile and compose override, and sets SANDBOX_AGENTS, PROFILE_COMPOSE
-# and PROFILE_STATUS.
+# Dockerfile and compose override, and sets SANDBOX_AGENTS, PROFILE_COMPOSE,
+# PROFILE_STATUS and OPENCODE_API_PORT (the 'opencode_port' setting; the
+# entrypoint points opencode at http://127.0.0.1:<port>/v1 over host
+# networking, where 127.0.0.1 is the host).
 python3 "$CONFIG_PY" "${PREPARE_ARGS[@]}"
 # shellcheck source=/dev/null
 source "$AUTH_DIR/profile.env"
-
-if [ -n "$PORT" ] && [[ " $SANDBOX_AGENTS " != *" opencode "* ]]; then
-    echo "Error: --port needs opencode, which this profile does not install." >&2
-    exit 1
-fi
+export OPENCODE_API_PORT
 
 # Stage the login and config of every agent in the profile, one directory per
 # agent, in a private directory that is mounted read-only. Filtering must

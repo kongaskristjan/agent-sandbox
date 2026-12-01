@@ -62,10 +62,6 @@ profile that mounts them. Volumes from the project's former name
 # Explicitly opt in to API-key forwarding
 ~/agent-sandbox/agent-sandbox --api-keys ~/projects/my-project
 
-# Point opencode at an OpenAI-compatible server on the host (e.g. a local
-# 'openai serve' on port 8080) instead of a hosted provider
-~/agent-sandbox/agent-sandbox --port 8080 ~/projects/my-project
-
 # Enable host networking (rootful Docker only — always on for rootless)
 ~/agent-sandbox/agent-sandbox --host-network ~/projects/my-project
 
@@ -118,10 +114,12 @@ features = ["python", "rust", "node-ts", "playwright"]
 agents = ["claude", "opencode", "codex"]  # installed agents, at least one
 network = "bridge"              # or "host"
 ports = [3000, "5173:5173"]     # published on 127.0.0.1; 3000 means 3000:3000
+opencode_port = 8080            # optional: a model server on the host, see opencode below
 ```
 
 Every key except the table name is optional; the defaults are `ubuntu`, no
-features, all agents, `bridge` and no ports.
+features, all agents, `bridge`, no ports and no `opencode_port`. The dialog
+does not ask about `opencode_port`; it keeps the value you set by hand.
 
 The profile for a run is, in order: `-p/--profile <name>`, the `profile` key
 of `<project-dir>/.agent-sandbox.toml`, then `default`. That per-project file
@@ -131,13 +129,14 @@ can only hold small overrides:
 profile = "gpu"
 ports = [8080]      # added to the profile's ports
 network = "host"    # replaces the profile's network
+opencode_port = 8080  # replaces the profile's opencode_port
 ```
 
 Ports are published with `docker compose run --service-ports` and bind to
 `127.0.0.1` only: `3000` becomes `127.0.0.1:3000:3000` and `"8080:3000"` becomes
 `127.0.0.1:8080:3000`. To reach a port from the LAN, name the host IP, e.g.
 `"0.0.0.0:3000:3000"`; specs with an IP are used as is. Under host networking (rootless Docker, `network = "host"`,
-`--host-network` or `--port`) the container already shares the host's ports,
+`--host-network` or `opencode_port`) the container already shares the host's ports,
 so configured ports are skipped with a warning.
 
 Each run regenerates the profile's build context in
@@ -246,10 +245,11 @@ ChatGPT login.
 `~/.config/opencode/opencode.json` is forwarded with API-key fields removed by
 default. State persists in the `opencode-data` volume.
 
-**`--port <port>`** points opencode at an OpenAI-compatible server running on the
-host (for example a local `openai serve`) instead of a hosted provider. The
-wrapper auto-enables host networking so the container can reach the host, and the
-entrypoint merges a `local` provider into opencode's config targeting
+**`opencode_port = <port>`**, in a profile or in the project's
+`.agent-sandbox.toml`, points opencode at an OpenAI-compatible server running on
+the host (for example a local `openai serve`) instead of a hosted provider. It
+switches the sandbox to host networking so the container can reach the host, and
+the entrypoint merges a `local` provider into opencode's config targeting
 `http://127.0.0.1:<port>/v1`, auto-discovering the server's models from
 `/v1/models` and pre-selecting the first one so opencode starts without a model
 prompt (a user-set `model` in the forwarded config is left alone). It is an error
@@ -359,7 +359,7 @@ Files are bind-mounted, so you can:
 ### Options
 
 ```
-Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--api-keys] [--port <port>] [project-dir]
+Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--api-keys] [project-dir]
        agent-sandbox config [--list]
 
 Starts the sandbox in a tmux session with a shell in the project; run
@@ -378,9 +378,6 @@ Options:
                   stay cached); future runs reuse the refreshed layer
   --api-keys      Also forward stored API keys and ANTHROPIC_API_KEY /
                   OPENAI_API_KEY (disabled by default)
-  --port <port>   Point opencode at an OpenAI-compatible server running
-                  on the host at this port; auto-enables host networking
-                  and auto-discovers its models
 
 Environment variables:
   AGENT_SANDBOX_MODE=rootless|rootful   Override Docker mode auto-detection
@@ -388,7 +385,7 @@ Environment variables:
   ANTHROPIC_API_KEY=sk-ant-...          API key (requires --api-keys)
   OPENAI_API_KEY=sk-...                API key (requires --api-keys)
   CODEX_HOME                          Host Codex directory (default ~/.codex)
-  OPENCODE_API_HOST=127.0.0.1          Host address --port targets (opencode)
+  OPENCODE_API_HOST=127.0.0.1          Host address 'opencode_port' targets
   XDG_CONFIG_HOME, XDG_CACHE_HOME     Locations of config.toml and generated files
 ```
 
