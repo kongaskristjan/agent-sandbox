@@ -1,10 +1,10 @@
 # agent-sandbox
 
-A Docker-based sandbox that boots into a tmux session where Claude Code, opencode and Codex run with automatic approvals. Images are built from machine-local **profiles** that combine a base (Ubuntu or CUDA), **features** (Python, Rust, TypeScript, Playwright, or your own), and the agents you use.
+A Docker-based sandbox that boots into a tmux session where Claude Code, opencode, Codex and Antigravity (`agy`) run with automatic approvals. Images are built from machine-local **profiles** that combine a base (Ubuntu or CUDA), **features** (Python, Rust, TypeScript, Playwright, or your own), and the agents you use.
 
 ## What it does
 
-- Starts a Docker container in a tmux session with a shell in your project; run `claude`, `opencode` or `codex` there, side by side if you like
+- Starts a Docker container in a tmux session with a shell in your project; run `claude`, `opencode`, `codex` or `agy` there, side by side if you like
 - Keeps the sandbox running when you detach or close the terminal; running `agent-sandbox` again attaches to it
 - Builds one image per profile; a configuration dialog creates the first profile on first run
 - Bind-mounts your project directory so you can edit files from both host (VS Code) and container (Claude Code)
@@ -85,7 +85,7 @@ Your project files are mounted at `/workspace/project`.
 
 tmux is the only way into a sandbox. A new sandbox opens one tmux window with
 a bash prompt in `/workspace/project` and a hint listing the profile's agents;
-nothing is launched for you. Type `claude`, `opencode` or `codex` and open more
+nothing is launched for you. Type `claude`, `opencode`, `codex` or `agy` and open more
 windows with `Ctrl-b c`.
 
 A sandbox is identified by its project directory and profile, and at most one
@@ -112,17 +112,20 @@ line scrollback, true color and the default `Ctrl-b` prefix.
 The agents need no flags to run without approval prompts; Docker provides the
 isolation boundary. Each install script in `agents/` writes a system-level
 config into the image, so nothing in your forwarded or persisted agent config
-is edited:
+is edited (Antigravity has no such file and is the exception):
 
 | Agent | File | Same as |
 | --- | --- | --- |
 | Claude Code | `/etc/claude-code/managed-settings.json` (bypass mode, confirmation dialog pre-accepted) | `claude --dangerously-skip-permissions` |
 | opencode | `/etc/opencode/opencode.json` (allows what opencode asks about by default) | `opencode --auto` |
 | Codex | `/etc/codex/managed_config.toml` (no approvals, no Codex sandbox, file login storage, trusted project) | `codex --dangerously-bypass-approvals-and-sandbox` |
+| Antigravity | `~/.gemini/antigravity-cli/settings.json` in the `agy-config` volume: `toolPermission`, `allowNonWorkspaceAccess` and the trusted project are set again on every start | `agy --dangerously-skip-permissions` |
 
-These files override your own agent config. Two differences from the flags: an
-explicit `"ask"` rule in your opencode config still prompts, and `codex exec`
-outside a git repository needs `--skip-git-repo-check`.
+These files override your own agent config. Differences from the flags: an
+explicit `"ask"` rule in your opencode config or in the sandbox's agy
+permissions still prompts, `codex exec` outside a git repository needs
+`--skip-git-repo-check`, and changing agy's Tool Permission in `/config` lasts
+until the sandbox restarts.
 
 ### Profiles
 
@@ -136,7 +139,7 @@ default = "dev"
 [profiles.dev]
 base = "ubuntu"                 # or "cuda" (NVIDIA GPU passthrough)
 features = ["python", "rust", "node-ts", "playwright"]
-agents = ["claude", "opencode", "codex"]  # installed agents, at least one
+agents = ["claude", "opencode", "codex", "agy"]  # installed agents, at least one
 network = "bridge"              # or "host"
 ports = [3000, "5173:5173"]     # published on 127.0.0.1; 3000 means 3000:3000
 opencode_port = 8080            # optional: a model server on the host, see opencode below
@@ -206,9 +209,10 @@ ownership into a new volume.
 ### Authentication
 
 Subscription/OAuth logins transfer by default. **API keys do not**: exporting
-`ANTHROPIC_API_KEY` or `OPENAI_API_KEY` alone does not forward them. Pass
-`--api-keys` to forward those variables and stored API-key credentials. This
-opt-in applies to all three agents, including Claude's legacy `primaryApiKey`.
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` alone does not
+forward them. Pass `--api-keys` to forward those variables and stored API-key
+credentials. This opt-in applies to all agents, including Claude's legacy
+`primaryApiKey`.
 
 The wrapper stages the auth/config of every agent in the profile (and of no
 other agent) in private temporary storage (auth and config files use `0600`)
@@ -269,6 +273,35 @@ ChatGPT login.
 `--api-keys`, as do `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Its JSON config at
 `~/.config/opencode/opencode.json` is forwarded with API-key fields removed by
 default. State persists in the `opencode-data` volume.
+
+**Antigravity (`agy`)**: Run `agy` on the host and sign in. agy keeps the login
+in the OS keyring as the item with service `gemini` and account `antigravity`
+(macOS login Keychain, read with `security`, so expect a Keychain prompt on
+first use; Secret Service on a Linux desktop, read with `secret-tool` when it
+is installed), or in `~/.gemini/antigravity-cli/antigravity-oauth-token` when it
+has no keyring. The wrapper forwards whichever of the two is fresher to the
+same file in the sandbox, where agy always uses the file. A host login is
+copied in once: later starts keep the sandbox's file, which agy refreshes, until
+you sign in again on the host. So if a forwarded login does not work, sign in
+with `agy` in the sandbox (it prints a URL and takes the code you paste back)
+and that login stays. If the host login is in a format the wrapper does not
+recognise, it says so and forwards nothing.
+
+Everything under the container's `~/.gemini` persists in the `agy-config`
+volume. Each start also forwards:
+
+- `~/.gemini/antigravity-cli/settings.json`, merged over the sandbox's own
+  settings. Host-specific keys are left out: `trustedWorkspaces`,
+  `modelProvider`, `sandboxProxy`, `statusLine`, `title` and `permissions`.
+- `~/.gemini/antigravity-cli/cache/onboarding.json`, so a new volume skips the
+  first-run screens you already completed on the host.
+- `~/.gemini/config/mcp_config.json`, replacing the sandbox's. Without
+  `--api-keys` each server's `env` and `headers`, its OAuth `clientSecret` and
+  API-key fields are removed, so servers that need them will not connect.
+
+With `--api-keys` and `GEMINI_API_KEY` set, agy uses the key instead of the
+forwarded login (`modelProvider` is set to `gemini` for that run and cleared on
+runs without it).
 
 **`opencode_port = <port>`**, in a profile or in the project's
 `.agent-sandbox.toml`, points opencode at an OpenAI-compatible server running on
@@ -391,7 +424,7 @@ Usage: agent-sandbox [-p <profile>] [--host-network] [--update] [--api-keys] [pr
 
 Starts the sandbox for a project directory and profile, or attaches to it
 when it is already running. You land in a tmux session with a shell in the
-project; run claude, opencode or codex there. They start with approvals off.
+project; run claude, opencode, codex or agy there. They start with approvals off.
 Ctrl-b d detaches and leaves the sandbox running; it stops when the last
 tmux window exits.
 
@@ -412,13 +445,14 @@ Options that only apply when the sandbox starts (refused while it runs):
   --update        Refresh the agent binaries in the image (other layers
                   stay cached); future runs reuse the refreshed layer
   --api-keys      Also forward stored API keys and ANTHROPIC_API_KEY /
-                  OPENAI_API_KEY (disabled by default)
+                  OPENAI_API_KEY / GEMINI_API_KEY (disabled by default)
 
 Environment variables:
   AGENT_SANDBOX_MODE=rootless|rootful   Override Docker mode auto-detection
   AGENT_SANDBOX_NO_MPS=1                Don't start the CUDA MPS control daemon
   ANTHROPIC_API_KEY=sk-ant-...          API key (requires --api-keys)
   OPENAI_API_KEY=sk-...                API key (requires --api-keys)
+  GEMINI_API_KEY=...                   API key for agy (requires --api-keys)
   CODEX_HOME                          Host Codex directory (default ~/.codex)
   OPENCODE_API_HOST=127.0.0.1          Host address 'opencode_port' targets
   XDG_CONFIG_HOME, XDG_CACHE_HOME     Locations of config.toml and generated files
@@ -469,7 +503,8 @@ Every image:
 - Node.js 22
 - tmux, git, git-lfs, curl, wget, build-essential, cmake, audio tools for voice mode
 - The profile's agents: Claude Code (native binary with voice support),
-  opencode (native binary), Codex (`@openai/codex`)
+  opencode (native binary), Codex (`@openai/codex`), Antigravity CLI (`agy`,
+  native binary)
 - The profile's features (see [Features](#features))
 
 A bare `python3` interpreter is always present as a dependency of the

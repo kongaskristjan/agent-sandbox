@@ -15,7 +15,7 @@ usage() {
     echo ""
     echo "Starts the sandbox for a project directory and profile, or attaches to it"
     echo "when it is already running. You land in a tmux session with a shell in the"
-    echo "project; run claude, opencode or codex there. They start with approvals off."
+    echo "project; run claude, opencode, codex or agy there. They start with approvals off."
     echo "Ctrl-b d detaches and leaves the sandbox running; it stops when the last"
     echo "tmux window exits."
     echo ""
@@ -36,12 +36,13 @@ usage() {
     echo "  --update        Refresh the agent binaries in the image (other layers"
     echo "                  stay cached); future runs reuse the refreshed layer"
     echo "  --api-keys      Also forward stored API keys and ANTHROPIC_API_KEY /"
-    echo "                  OPENAI_API_KEY (disabled by default)"
+    echo "                  OPENAI_API_KEY / GEMINI_API_KEY (disabled by default)"
     echo ""
     echo "Environment variables:"
     echo "  AGENT_SANDBOX_MODE=rootless|rootful   Override Docker mode auto-detection"
     echo "  ANTHROPIC_API_KEY=sk-ant-...          API key (requires --api-keys)"
     echo "  OPENAI_API_KEY=sk-...                API key (requires --api-keys)"
+    echo "  GEMINI_API_KEY=...                   API key for agy (requires --api-keys)"
     echo "  CODEX_HOME                          Host Codex directory (default ~/.codex)"
     echo "  OPENCODE_API_HOST=127.0.0.1          Host address 'opencode_port' targets"
     exit 0
@@ -175,7 +176,7 @@ while [ "$#" -gt 0 ]; do
             exit 1
             ;;
         --agents|--opencode|--codex)
-            echo "Error: $1 was removed. The sandbox always starts in tmux; run the agent there (claude, opencode, codex, or 'claude agents')." >&2
+            echo "Error: $1 was removed. The sandbox always starts in tmux; run the agent there (claude, opencode, codex, agy, or 'claude agents')." >&2
             exit 1
             ;;
         --port)
@@ -321,6 +322,33 @@ stage_opencode() {
     fi
 }
 
+stage_agy() {
+    local home="$HOME/.gemini" keyring="$AUTH_DIR/agy-keyring" known=true
+    # agy keeps its login in the OS keyring (service gemini, account
+    # antigravity), or in a file when it cannot use one.
+    if [ "$(uname -s)" = "Darwin" ]; then
+        (umask 077; security find-generic-password -s gemini -a antigravity -w > "$keyring" 2>/dev/null) || true
+    elif command -v secret-tool >/dev/null 2>&1; then
+        (umask 077; secret-tool lookup service gemini username antigravity > "$keyring" 2>/dev/null) || true
+    fi
+    python3 "$SCRIPT_DIR/prepare-auth.py" agy "$keyring" "$home/antigravity-cli/antigravity-oauth-token" \
+        "$1/oauth-token" "$API_KEYS" || known=false
+    rm -f "$keyring"
+    stage_auth agy-settings "$home/antigravity-cli/settings.json" "$1/settings.json"
+    # Without it a new sandbox volume starts with agy's first-run screens.
+    stage_auth config "$home/antigravity-cli/cache/onboarding.json" "$1/onboarding.json"
+    stage_auth agy-mcp "$home/config/mcp_config.json" "$1/mcp_config.json"
+    if [ ! -s "$1/oauth-token" ] && [ -z "$SANDBOX_GEMINI_API_KEY" ]; then
+        if [ "$known" = true ]; then
+            echo "Warning: no agy host login found; using any existing sandbox login." >&2
+        else
+            echo "Warning: the agy host login is not in a format this version understands;" >&2
+            echo "not forwarding it, and using any existing sandbox login." >&2
+        fi
+        echo "Run 'agy' in the sandbox to log in there." >&2
+    fi
+}
+
 start_sandbox() {
     # Stage the login and config of every agent in the profile, one directory
     # per agent, in a private directory that is mounted read-only. Filtering
@@ -330,9 +358,11 @@ start_sandbox() {
     export SANDBOX_API_KEYS="$API_KEYS"
     export SANDBOX_ANTHROPIC_API_KEY=""
     export SANDBOX_OPENAI_API_KEY=""
+    export SANDBOX_GEMINI_API_KEY=""
     if [ "$API_KEYS" = true ]; then
         export SANDBOX_ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
         export SANDBOX_OPENAI_API_KEY="${OPENAI_API_KEY:-}"
+        export SANDBOX_GEMINI_API_KEY="${GEMINI_API_KEY:-}"
     fi
     mkdir -m 700 "$SANDBOX_AUTH_DIR"
     local agent f

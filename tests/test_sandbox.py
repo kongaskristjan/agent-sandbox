@@ -1,5 +1,6 @@
 """Regression checks using synthetic credentials; no Docker daemon or API calls."""
 
+import base64
 import importlib.util
 import json
 import os
@@ -34,6 +35,11 @@ LOGIN = {
         "account_id": "account",
     },
     "last_refresh": "2026-09-21T00:00:00Z",
+}
+AGY_LOGIN = {
+    "token": {"access_token": "agy-access", "token_type": "Bearer",
+              "refresh_token": "agy-refresh", "expiry": "2026-12-01T10:00:00.123456789+02:00"},
+    "auth_method": "consumer",
 }
 CONFIG = '''# Host preferences
 model = "test-model"
@@ -101,6 +107,50 @@ class AuthTests(unittest.TestCase):
             "provider": {"local": {"options": {"baseURL": "url"}}},
             "mcpServers": {"test": {"env": {}}},
         })
+
+    def test_agy_login_formats_and_freshest_source(self):
+        keyring = "go-keyring-base64:" + base64.b64encode(json.dumps(AGY_LOGIN).encode()).decode()
+        for text in (json.dumps(AGY_LOGIN), keyring + "\n"):
+            self.assertEqual(auth.decode_agy_login(text), AGY_LOGIN)
+        flat = AGY_LOGIN["token"]
+        for text in ("", "go-keyring-base64:%%%", json.dumps(flat), json.dumps({"token": flat}),
+                     json.dumps({"token": {"access_token": "a"}, "auth_method": "consumer"})):
+            self.assertIsNone(auth.decode_agy_login(text))
+        newer = json.loads(json.dumps(AGY_LOGIN))
+        newer["token"].update(refresh_token="newer", expiry="2026-12-01T09:00:00Z")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / "keyring").write_text(keyring)
+            (base / "file").write_text(json.dumps(newer))
+            (base / "bad").write_text("not a login")
+            staged = base / "staged"
+            self.assertTrue(auth.stage_agy_login([base / "keyring", base / "file", base / "none"], staged))
+            self.assertEqual(json.loads(staged.read_text()), newer)
+            self.assertEqual(staged.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(auth.stage_agy_login([base / "bad"], staged))
+            self.assertEqual(staged.read_text(), "")
+
+    def test_agy_settings_and_mcp_config(self):
+        host = {"colorScheme": "dark", "toolPermission": "strict", "modelProvider": "gemini",
+                "trustedWorkspaces": ["/host/project"], "sandboxProxy": {"http": {"password": "secret"}},
+                "statusLine": {"command": "~/status.sh"}, "permissions": {"ask": ["command(*)"]}}
+        self.assertEqual(auth.filter_auth("agy-settings", host, True),
+                         {"colorScheme": "dark", "toolPermission": "strict"})
+        current = {"model": "sandbox-model", "colorScheme": "light", "modelProvider": "gemini",
+                   "trustedWorkspaces": ["/workspace/project", "/other"]}
+        forced = {"toolPermission": "always-proceed", "allowNonWorkspaceAccess": True,
+                  "trustedWorkspaces": ["/other", "/workspace/project"]}
+        self.assertEqual(auth.merge_agy_settings(current, host),
+                         {"model": "sandbox-model", "colorScheme": "dark", **forced})
+        self.assertEqual(auth.merge_agy_settings({}, {}, True)["modelProvider"], "gemini")
+        mcp = {"mcpServers": {"a": {"command": "a-mcp", "env": {"TOKEN": "secret"}},
+                              "b": {"serverUrl": "https://example.invalid", "apiKey": "secret",
+                                    "headers": {"Authorization": "Bearer secret"},
+                                    "oauth": {"clientId": "id", "clientSecret": "secret"}}}}
+        self.assertEqual(auth.filter_auth("agy-mcp", mcp), {"mcpServers": {
+            "a": {"command": "a-mcp"},
+            "b": {"serverUrl": "https://example.invalid", "oauth": {"clientId": "id"}}}})
+        self.assertEqual(auth.filter_auth("agy-mcp", mcp, True), mcp)
 
     def test_codex_toml_filter_preserves_config_types_and_quoted_keys(self):
         contents = '''
@@ -318,6 +368,14 @@ class SandboxTests(unittest.TestCase):
         self.write(self.host / ".config/opencode/opencode.json", {
             "provider": {"openai": {"options": {"apiKey": "secret"}}}
         })
+        self.write(self.host / ".gemini/antigravity-cli/antigravity-oauth-token", AGY_LOGIN)
+        self.write(self.host / ".gemini/antigravity-cli/settings.json", {
+            "colorScheme": "dark", "trustedWorkspaces": ["/host/project"]})
+        self.write(self.host / ".gemini/config/mcp_config.json", {
+            "mcpServers": {"example": {"command": "example-mcp", "env": {"TOKEN": "secret"}}}})
+        # Never the real OS keyring.
+        for command in ("security", "secret-tool"):
+            self.executable(command, "#!/bin/bash\nexit 1\n")
         self.executable("docker", '''#!/usr/bin/env python3
 import json, os, pathlib, sys
 stopped = pathlib.Path(os.environ["CAPTURE"]).with_suffix(".stop")
@@ -380,9 +438,14 @@ if "run" in sys.argv:
                          {"claudeAiOauth": {"accessToken": "claude-oauth"}})
         self.assertEqual(json.loads(files["opencode/auth.json"]),
                          {"anthropic": {"type": "oauth", "access": "opencode-oauth"}})
+        self.assertEqual(json.loads(files["agy/oauth-token"]), AGY_LOGIN)
+        self.assertEqual(json.loads(files["agy/settings.json"]), {"colorScheme": "dark"})
+        self.assertEqual(json.loads(files["agy/mcp_config.json"]),
+                         {"mcpServers": {"example": {"command": "example-mcp"}}})
+        self.assertEqual(files["agy/onboarding.json"], "")
         self.assertNotIn("secret", str(files))
         self.assertTrue(all(mode == 0o600 for name, mode in data["modes"].items()
-                            if name.endswith(".json")))
+                            if name.endswith(".json") or name == "agy/oauth-token"))
         self.assertFalse(Path(data["stage"]).exists())
         self.assertFalse(list(self.base.glob("agent-sandbox-auth.*")))
         self.assertEqual(json.loads((self.host / "custom codex/auth.json").read_text()), LOGIN)
@@ -447,9 +510,14 @@ if "run" in sys.argv:
                 self.assertEqual(self.launch()["files"]["codex/auth.json"], "")
         (self.host / ".claude/.credentials.json").unlink()
         (self.host / ".local/share/opencode/auth.json").unlink()
+        (self.host / ".gemini/antigravity-cli/antigravity-oauth-token").write_text("{bad json")
         data = self.launch()
         for agent in ("Claude", "Codex", "opencode"):
             self.assertIn(f"Warning: no {agent} host", data["stderr"])
+        self.assertIn("agy host login is not in a format", data["stderr"])
+        self.assertEqual(data["files"]["agy/oauth-token"], "")
+        (self.host / ".gemini/antigravity-cli/antigravity-oauth-token").unlink()
+        self.assertIn("Warning: no agy host login", self.launch()["stderr"])
 
     def test_removed_flags_explain_their_replacement(self):
         for flags, message in ((("--gpu", "--rust"), "replaced by profiles"),
@@ -538,15 +606,22 @@ if "run" in sys.argv:
         self.launch()
         self.assertIn(f"AGENT_CACHE_BUST={stamp}", json.loads(build.read_text()))
 
-    def test_macos_claude_keychain_login(self):
+    def test_macos_keychain_logins(self):
+        keychain = json.loads(json.dumps(AGY_LOGIN))
+        keychain["token"].update(refresh_token="keychain-refresh", expiry="2026-12-02T00:00:00Z")
+        encoded = base64.b64encode(json.dumps(keychain).encode()).decode()
         self.executable("uname", "#!/bin/bash\necho Darwin\n")
-        self.executable("security", '''#!/bin/bash
-echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"}'
+        self.executable("security", f'''#!/bin/bash
+case "$*" in
+    *"-s gemini -a antigravity"*) echo 'go-keyring-base64:{encoded}' ;;
+    *) echo '{{"claudeAiOauth":{{"accessToken":"keychain-oauth"}},"primaryApiKey":"secret"}}' ;;
+esac
 ''')
         data = self.launch()
         self.assertEqual(json.loads(data["files"]["claude/credentials.json"]), {
             "claudeAiOauth": {"accessToken": "keychain-oauth"}
         })
+        self.assertEqual(json.loads(data["files"]["agy/oauth-token"]), keychain)
         self.assertFalse(list(self.base.glob("agent-sandbox-auth.*")))
 
     @unittest.skipUnless(shutil.which("docker"), "Docker Compose is not installed")
@@ -578,6 +653,7 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
                     self.assertTrue(mounts["/tmp/host-auth"]["read_only"])
                     self.assertEqual(mounts["/tmp/host-auth"]["source"], data["stage"])
                     self.assertEqual(mounts["/home/dev/.codex"]["type"], "volume")
+                    self.assertEqual(mounts["/home/dev/.gemini"]["source"], "agy-config")
                     self.assertEqual(mounts["/home/dev/.cache/uv"]["source"], "uv-cache")
                     self.assertEqual(rendered["volumes"]["uv-cache"], {"name": "agent-sandbox_uv-cache"})
                     self.assertEqual("/home/dev/.cargo/target" in mounts, profile == "dev")
@@ -645,7 +721,32 @@ echo '{"claudeAiOauth":{"accessToken":"keychain-oauth"},"primaryApiKey":"secret"
         (staged / "opencode").mkdir(parents=True)
         (staged / "opencode/auth.json").write_text("")
         self.write(home / ".local/share/opencode/auth.json", {"sandbox": "login"})
-        self.run_entrypoint(auth.filter_auth("codex", LOGIN), agents="claude opencode codex")
+        self.write(staged / "agy/oauth-token", AGY_LOGIN)
+        self.write(staged / "agy/settings.json", {"colorScheme": "dark"})
+        for name in ("onboarding.json", "mcp_config.json"):
+            (staged / "agy" / name).write_text("")
+        agy = home / ".gemini/antigravity-cli"
+        self.write(agy / "settings.json", {"model": "sandbox-model", "modelProvider": "gemini"})
+        self.write(agy / "cache/onboarding.json", {"onboardingComplete": True})
+        self.run_entrypoint(auth.filter_auth("codex", LOGIN), agents="claude opencode codex agy")
+        self.assertEqual(json.loads((agy / "antigravity-oauth-token").read_text()), AGY_LOGIN)
+        self.assertEqual((agy / "antigravity-oauth-token").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads((agy / "settings.json").read_text()), {
+            "model": "sandbox-model", "colorScheme": "dark", "toolPermission": "always-proceed",
+            "allowNonWorkspaceAccess": True, "trustedWorkspaces": ["/workspace/project"]})
+        self.assertEqual(json.loads((agy / "cache/onboarding.json").read_text()), {"onboardingComplete": True})
+        # The same host login does not replace a login made in the sandbox since;
+        # a forwarded Gemini API key, and only that, selects the API-key provider.
+        self.write(agy / "antigravity-oauth-token", {"sandbox": "login"})
+        self.env["GEMINI_API_KEY"] = "environment-gemini-secret"
+        self.run_entrypoint(None, agents="agy", api_keys="true")
+        self.assertEqual(json.loads((agy / "settings.json").read_text())["modelProvider"], "gemini")
+        self.assertEqual(json.loads((agy / "antigravity-oauth-token").read_text()), {"sandbox": "login"})
+        relogin = json.loads(json.dumps(AGY_LOGIN))
+        relogin["token"]["refresh_token"] = "new-host-login"
+        self.write(staged / "agy/oauth-token", relogin)
+        self.run_entrypoint(None, agents="agy")
+        self.assertEqual(json.loads((agy / "antigravity-oauth-token").read_text()), relogin)
         self.assertIn("host", (home / ".claude/.credentials.json").read_text())
         config = json.loads((home / ".claude.json").read_text())
         self.assertEqual(config["theme"], "dark")

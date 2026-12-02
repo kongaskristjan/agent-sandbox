@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Stage host authentication and Codex setup before Docker can access them."""
 
+import base64
+import hashlib
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -25,6 +29,10 @@ def without_api_keys(value):
 def filter_auth(kind, data, allow_api_keys=False):
     if not isinstance(data, dict):
         return {}
+    if kind == "agy-settings":
+        data = filter_agy_settings(data)
+    if kind == "agy-mcp":
+        return filter_agy_mcp(data, allow_api_keys)
     if allow_api_keys:
         return data
     if kind == "codex":
@@ -52,6 +60,129 @@ def filter_auth(kind, data, allow_api_keys=False):
             if isinstance(auth, dict) and auth.get("type") == "oauth"
         }
     return without_api_keys(data)
+
+
+# Antigravity (agy) ---------------------------------------------------------
+
+AGY_KEYRING_PREFIX = "go-keyring-base64:"  # how agy's keyring library stores it on macOS
+# Host settings that are host paths, run host scripts, hold a proxy password,
+# or are decided per start by the entrypoint.
+AGY_HOST_ONLY_SETTINGS = ("trustedWorkspaces", "modelProvider", "sandboxProxy",
+                          "statusLine", "title", "permissions")
+
+
+def decode_agy_login(text):
+    """Return agy's stored login from a token file or keyring value, or None."""
+    text = text.strip()
+    try:
+        if text.startswith(AGY_KEYRING_PREFIX):
+            text = base64.b64decode(text[len(AGY_KEYRING_PREFIX):], validate=True).decode()
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("token"), dict):
+        return None
+    if not data["token"].get("refresh_token") or not data.get("auth_method"):
+        return None
+    return data
+
+
+def agy_login_expiry(login):
+    # Go writes RFC 3339 with up to nine fractional digits.
+    match = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)\Z",
+                     str(login["token"].get("expiry", "")))
+    if not match:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return datetime.fromisoformat(match.group(1) + match.group(2).replace("Z", "+00:00"))
+
+
+def stage_agy_login(sources, destination):
+    """Stage the freshest readable host login; return False if one was unreadable."""
+    logins, readable = [], True
+    for source in sources:
+        try:
+            text = Path(source).read_text()
+        except (OSError, ValueError):
+            continue
+        if text.strip():
+            login = decode_agy_login(text)
+            if login is None:
+                readable = False
+            else:
+                logins.append(login)
+    with open(destination, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+        if logins:
+            json.dump(max(logins, key=agy_login_expiry), stream)
+    return readable
+
+
+def install_agy_login(staged, target):
+    """Put the staged host login in place, once per host login: after that the
+    sandbox's file is the newer one, refreshed or replaced by a login made in
+    the sandbox. Return True when the host login was installed."""
+    try:
+        login = decode_agy_login(Path(staged).read_text())
+    except OSError:
+        login = None
+    if login is None:
+        return False
+    marker = Path(f"{target}.host")
+    digest = hashlib.sha256(login["token"]["refresh_token"].encode()).hexdigest()
+    try:
+        if Path(target).stat().st_size and marker.read_text() == digest:
+            return False
+    except OSError:
+        pass
+    write_private_json(target, login)
+    marker.write_text(digest)
+    marker.chmod(0o600)
+    return True
+
+
+def filter_agy_settings(data):
+    return {key: value for key, value in data.items() if key not in AGY_HOST_ONLY_SETTINGS}
+
+
+def filter_agy_mcp(data, allow_api_keys=False):
+    """Drop what MCP server entries use to carry secrets."""
+    servers = data.get("mcpServers")
+    if allow_api_keys or not isinstance(servers, dict):
+        return data
+    filtered = {}
+    for name, server in servers.items():
+        if isinstance(server, dict):
+            server = {key: value for key, value in server.items() if key not in ("env", "headers")}
+            if isinstance(server.get("oauth"), dict):
+                server["oauth"] = {key: value for key, value in server["oauth"].items()
+                                   if key != "clientSecret"}
+        filtered[name] = server
+    return without_api_keys({**data, "mcpServers": filtered})
+
+
+def merge_agy_settings(current, host, gemini_key=False, project="/workspace/project"):
+    """The sandbox's settings.json: its own, then the host's, then what a bare
+    `agy` needs to run like `agy --dangerously-skip-permissions` in a trusted
+    project. agy has no managed settings file that could hold these."""
+    settings = {**current, **filter_agy_settings(host)}
+    settings["toolPermission"] = "always-proceed"
+    settings["allowNonWorkspaceAccess"] = True
+    trusted = settings.get("trustedWorkspaces")
+    trusted = [path for path in trusted if path != project] if isinstance(trusted, list) else []
+    settings["trustedWorkspaces"] = trusted + [project]
+    # agy refuses to start with this set and no GEMINI_API_KEY, and ignores
+    # the forwarded login with it.
+    settings.pop("modelProvider", None)
+    if gemini_key:
+        settings["modelProvider"] = "gemini"
+    return settings
+
+
+def read_json_object(path):
+    try:
+        data = json.loads(Path(path).read_text().strip() or "{}")
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def stage_codex_config(source, destination, allow_api_keys=False):
@@ -124,8 +255,27 @@ def stage_codex_setup(source, destination, allow_api_keys=False):
                     stage_codex_config(config, config, allow_api_keys)
 
 
+def write_private_json(destination, data):
+    tmp = f"{destination}.tmp"
+    with open(tmp, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+        json.dump(data, stream, indent=2)
+    os.replace(tmp, destination)
+
+
 def main():
-    kind, source, destination, allow = sys.argv[1:]
+    kind, *sources, destination, allow = sys.argv[1:]
+    if kind == "agy":
+        # Exit status 3: a host login exists but is not in a known format.
+        sys.exit(0 if stage_agy_login(sources, destination) else 3)
+    (source,) = sources
+    if kind == "agy-install":
+        # Exit status 3: nothing to install.
+        sys.exit(0 if install_agy_login(source, destination) else 3)
+    if kind == "agy-merge":
+        # source: staged host settings; destination: the sandbox's settings.json.
+        write_private_json(destination, merge_agy_settings(
+            read_json_object(destination), read_json_object(source), allow == "true"))
+        return
     if kind == "codex-setup":
         stage_codex_setup(Path(source), Path(destination), allow == "true")
         return

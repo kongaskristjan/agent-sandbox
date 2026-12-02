@@ -278,6 +278,37 @@ OPENAIEOF
     chmod 600 "$config" 2>/dev/null || true
 }
 
+setup_agy() {
+    # agy keeps everything under ~/.gemini: its login, settings.json and
+    # first-run state in antigravity-cli, MCP servers in config.
+    local home=/home/dev/.gemini gemini_key=false
+    local cli="$home/antigravity-cli"
+    mkdir -p "$cli/cache" "$home/config"
+    chown dev:dev "$home" "$cli" "$cli/cache" "$home/config" 2>/dev/null || true
+    # Only a host login not seen before replaces the sandbox's: a login made
+    # in the sandbox would otherwise be lost on every start.
+    if python3 /usr/local/lib/agent-sandbox/prepare-auth.py agy-install \
+            "$STAGED/agy/oauth-token" "$cli/antigravity-oauth-token" false; then
+        chown dev:dev "$cli/antigravity-oauth-token" "$cli/antigravity-oauth-token.host"
+    fi
+    if [ -s "$STAGED/agy/onboarding.json" ]; then
+        copy_private "$STAGED/agy/onboarding.json" "$cli/cache/onboarding.json"
+    fi
+    if [ -s "$STAGED/agy/mcp_config.json" ]; then
+        copy_private "$STAGED/agy/mcp_config.json" "$home/config/mcp_config.json"
+    fi
+    if [ "${SANDBOX_API_KEYS:-false}" = true ] && [ -n "${GEMINI_API_KEY:-}" ]; then
+        gemini_key=true
+    fi
+    # Approvals off and the project trusted, as `agy
+    # --dangerously-skip-permissions` would run; the API key only when forwarded.
+    if ! python3 /usr/local/lib/agent-sandbox/prepare-auth.py agy-merge \
+            "$STAGED/agy/settings.json" "$cli/settings.json" "$gemini_key"; then
+        echo "warning: could not write agy's settings; it will ask for approvals" >&2
+    fi
+    chown dev:dev "$cli/settings.json" 2>/dev/null || true
+}
+
 for agent in ${SANDBOX_AGENTS:-}; do
     "setup_$agent"
 done

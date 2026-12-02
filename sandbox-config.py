@@ -20,13 +20,13 @@ BASES = {
 # Command -> label. An agent also needs agents/<name>.sh (install plus its
 # auto-approve config), stage_<name> in the wrapper, setup_<name> in the
 # entrypoint and its volumes in docker-compose.yml.
-AGENTS = {"claude": "Claude Code", "opencode": "opencode", "codex": "Codex"}
+AGENTS = {"claude": "Claude Code", "opencode": "opencode", "codex": "Codex", "agy": "Antigravity"}
 NETWORKS = ("bridge", "host")
 PROFILE_KEYS = ("base", "features", "agents", "network", "ports", "opencode_port")
 PROJECT_KEYS = ("profile", "ports", "network", "opencode_port")
 DEFAULT_FEATURES = ("python", "playwright")
 # Declared in docker-compose.yml; features can't reuse these names.
-BASE_VOLUMES = ("claude-config", "codex-config", "opencode-config", "opencode-data")
+BASE_VOLUMES = ("claude-config", "codex-config", "opencode-config", "opencode-data", "agy-config")
 PROJECT_FILE = ".agent-sandbox.toml"
 
 NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")

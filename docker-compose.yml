@@ -8,8 +8,11 @@ services:
     environment:
       - ANTHROPIC_API_KEY=${SANDBOX_ANTHROPIC_API_KEY:-}
       - OPENAI_API_KEY=${SANDBOX_OPENAI_API_KEY:-}
+      - GEMINI_API_KEY=${SANDBOX_GEMINI_API_KEY:-}
       - SANDBOX_API_KEYS=${SANDBOX_API_KEYS:-false}
       - CODEX_HOME=/home/dev/.codex
+      # agy keeps its login in a file, where the entrypoint puts the host's.
+      - AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
       - AGENT_SANDBOX_NO_MPS=${AGENT_SANDBOX_NO_MPS:-}
       # Host OpenAI-compatible server port ('opencode_port'). When set, the
       # entrypoint points opencode at
@@ -34,6 +37,7 @@ services:
       - codex-config:/home/dev/.codex
       - opencode-config:/home/dev/.config/opencode
       - opencode-data:/home/dev/.local/share/opencode
+      - agy-config:/home/dev/.gemini
       - /run/user/${HOST_UID:-1000}/pulse:/run/user/${HOST_UID:-1000}/pulse
       - ${HOME}/.gitconfig:/tmp/host-gitconfig:ro
       - ${HOME}/.config/pulse/cookie:/tmp/host-pulse-cookie:ro
@@ -47,3 +51,4 @@ volumes:
   claude-config:
   opencode-config:
   opencode-data:
+  agy-config:
