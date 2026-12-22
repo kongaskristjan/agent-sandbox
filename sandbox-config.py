@@ -163,10 +163,8 @@ def check_profile(name, raw):
         raise ConfigError(f"{where}: profile names use lowercase letters, digits and '-'")
     if not isinstance(raw, dict):
         raise ConfigError(f"{where}: must be a table")
-    if "default_agent" in raw:
-        raise ConfigError(f"{where}: remove 'default_agent'. The sandbox now always starts "
-                          "in tmux, where you run any of the profile's agents by name.")
-    check_unknown(where, raw, PROFILE_KEYS)
+    # Ignore the startup agent saved by older versions that launched it directly.
+    check_unknown(where, raw.keys() - {"default_agent"}, PROFILE_KEYS)
     profile = {
         "base": check_type(where, "base", raw.get("base", "ubuntu"), str),
         "features": check_type(where, "features", raw.get("features", []), list),

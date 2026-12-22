@@ -244,9 +244,13 @@ class ProfileTests(unittest.TestCase):
         profiles.generate("t", profile, features)
         self.assertFalse((path.parent / "features/zeta").exists())
 
+    def test_legacy_default_agent_is_ignored(self):
+        raw = {"agents": ["claude", "codex"]}
+        self.assertEqual(profiles.check_profile("p", {**raw, "default_agent": "claude"}),
+                         profiles.check_profile("p", raw))
+
     def test_invalid_profiles_are_rejected(self):
         for raw, message in (({"agents": []}, "non-empty"),
-                             ({"default_agent": "claude"}, "always starts in tmux"),
                              ({"gpu": True}, "unknown key"), ({"ports": ["x"]}, "invalid port"),
                              ({"opencode_port": 0}, "port number"),
                              ({"agents": ["claude"], "opencode_port": 8080}, "needs opencode")):
